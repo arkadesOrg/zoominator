@@ -170,10 +170,13 @@ The tag must match the `buildspec.json` version; the workflow fails otherwise.
 - **Linux (X11):** Supported via XInput2
 - **Wheel zoom:** Supported on Windows and Linux X11. Zoom-in and zoom-out sensitivity, minimum and
   maximum zoom, and animation durations are configurable in the Advanced tab.
-- **Wayland:** Native sessions are detected and X11 hooks are disabled. The
-  Global Shortcuts portal can support hotkeys, but Wayland currently has no
-  standard passive global cursor-position portal, so full mouse tracking still
-  requires compositor-specific input capture support.
+- **Wayland:** Cursor tracking uses the cursor position reported by a compatible
+  OBS PipeWire screen or window capture. Use the OBS build with the
+  `get_cursor_position` procedure, enable **Show Cursor** on the capture, and add
+  it directly to the current scene, then select it in Zoominator. Tracking
+  pauses when the capture has no
+  usable cursor position. Use **Tools → Zoominator: Toggle Zoom** on native
+  Wayland, where the XInput2 triggers are unavailable.
 
 ---
 

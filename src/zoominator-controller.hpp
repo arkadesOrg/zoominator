@@ -61,6 +61,7 @@ public:
 	void initialize();
 	void shutdown();
 	void showDialog();
+	void toggleZoom();
 	void saveSettings();
 	void loadSettings();
 	void notifySettingsChanged();
@@ -152,6 +153,9 @@ private:
 	void enumerateTargetItemsInCurrentScene(std::vector<obs_sceneitem_t *> &items) const;
 
 	bool getCursorPos(int &x, int &y) const;
+#if defined(__linux__)
+	bool mapPipeWireCursor(obs_scene_t *scene, int &x, int &y, float &sx, float &sy) const;
+#endif
 	bool mapCursorToScenePixels(int cursorX, int cursorY, float &sx, float &sy, bool &cursorInside) const;
 
 	void captureOriginal(obs_sceneitem_t *item);

@@ -2129,6 +2129,63 @@ void ZoominatorController::refreshCaptureTargets(qint64 nowMs)
 #endif
 }
 
+#if defined(__linux__)
+bool ZoominatorController::mapPipeWireCursor(obs_scene_t *scene, int &x, int &y, float &sx, float &sy) const
+{
+	if (!scene)
+		return false;
+
+	// Prefer the topmost visible capture with a cursor inside its crop.
+	for (auto it = sceneItems.rbegin(); it != sceneItems.rend(); ++it) {
+		const auto &state = *it;
+		if (!state.item || !state.orig.valid || !obs_sceneitem_visible(state.item) ||
+		    obs_sceneitem_get_scene(state.item) != scene)
+			continue;
+
+		obs_source_t *source = obs_sceneitem_get_source(state.item);
+		if (!source)
+			continue;
+		const char *id = obs_source_get_id(source);
+		if (!id || !QString::fromUtf8(id).startsWith(QStringLiteral("pipewire-")))
+			continue;
+
+		uint8_t storage[256];
+		calldata_t params;
+		calldata_init_fixed(&params, storage, sizeof(storage));
+		if (!proc_handler_call(obs_source_get_proc_handler(source), "get_cursor_position", &params) ||
+		    !calldata_bool(&params, "valid"))
+			continue;
+
+		const auto &orig = state.orig;
+		zoominator::CaptureMap map;
+		map.rectW = map.srcW = obs_source_get_width(source);
+		map.rectH = map.srcH = obs_source_get_height(source);
+		map.cropL = orig.crop.left;
+		map.cropT = orig.crop.top;
+		map.cropR = orig.crop.right;
+		map.cropB = orig.crop.bottom;
+		map.posX = orig.effectivePos.x;
+		map.posY = orig.effectivePos.y;
+		map.scaleX = orig.effectiveScale.x;
+		map.scaleY = orig.effectiveScale.y;
+		map.rotDeg = orig.rot;
+
+		const int cx = (int)calldata_int(&params, "x");
+		const int cy = (int)calldata_int(&params, "y");
+		double mx = 0.0, my = 0.0;
+		bool inside = false;
+		if (zoominator::capture_map_cursor(map, cx, cy, mx, my, inside) && inside) {
+			x = cx;
+			y = cy;
+			sx = (float)mx;
+			sy = (float)my;
+			return true;
+		}
+	}
+	return false;
+}
+#endif
+
 bool ZoominatorController::mapCursorToScenePixels(int cursorX, int cursorY, float &sx, float &sy,
 						  bool &cursorInside) const
 {
@@ -3342,7 +3399,17 @@ void ZoominatorController::onTick()
 	float sx = 0.0f, sy = 0.0f;
 	bool insideNow = false;
 	refreshCaptureTargets(QDateTime::currentMSecsSinceEpoch());
-	const bool mappedNow = getCursorPos(cx, cy) && mapCursorToScenePixels(cx, cy, sx, sy, insideNow);
+	bool mappedNow;
+#if defined(__linux__)
+	if (QGuiApplication::platformName().startsWith(QStringLiteral("wayland"), Qt::CaseInsensitive)) {
+		mappedNow = mapPipeWireCursor(sceneSource ? obs_scene_from_source(sceneSource) : nullptr, cx, cy,
+					      sx, sy);
+		insideNow = mappedNow;
+	} else
+#endif
+	{
+		mappedNow = getCursorPos(cx, cy) && mapCursorToScenePixels(cx, cy, sx, sy, insideNow);
+	}
 
 	if (debug) {
 		const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
@@ -4150,23 +4217,29 @@ bool ZoominatorController::triggerMatchesMouse(unsigned int msg, unsigned short 
 #endif
 }
 
+void ZoominatorController::toggleZoom()
+{
+	zoomLatched = !zoomLatched;
+	if (!zoomLatched) {
+		startZoomOut();
+		return;
+	}
+
+	followHasPos = false;
+	lastCursorSampleValid = false;
+	lastCursorMovementMs = 0;
+	mouseTrackingIdle = false;
+	targetHasPos = false;
+	startZoomIn();
+}
+
 void ZoominatorController::onTriggerDown()
 {
 	if (debug)
 		blog(LOG_INFO, "[Zoominator] Trigger DOWN");
 
 	if (hotkeyMode == "toggle") {
-		zoomLatched = !zoomLatched;
-		if (zoomLatched) {
-			followHasPos = false;
-			lastCursorSampleValid = false;
-			lastCursorMovementMs = 0;
-			mouseTrackingIdle = false;
-			targetHasPos = false;
-			startZoomIn();
-		} else {
-			startZoomOut();
-		}
+		toggleZoom();
 		return;
 	}
 
@@ -4738,10 +4811,9 @@ void ZoominatorController::installHooks()
 
 	const QString platform = QGuiApplication::platformName();
 	if (platform.startsWith(QStringLiteral("wayland"), Qt::CaseInsensitive)) {
-		blog(LOG_WARNING,
-		     "[Zoominator] Native Wayland session detected. XInput2 hooks and global cursor tracking are disabled. "
-		     "The Global Shortcuts portal can provide hotkeys, but Wayland has no passive global cursor-position "
-		     "portal; full tracking requires a compositor-supported input-capture workflow.");
+		blog(LOG_INFO,
+		     "[Zoominator] Native Wayland: cursor tracking uses supported OBS PipeWire captures. "
+		     "XInput2 hooks are disabled.");
 		return;
 	}
 
