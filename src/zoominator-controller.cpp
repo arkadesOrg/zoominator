@@ -104,6 +104,7 @@ bool ZoominatorController::usesWheelZoomGesture() const
 
 void ZoominatorController::beginWheelZoomGesture()
 {
+	finishFocusZoom();
 	zoomAdjustButtonHeld = true;
 	zoomAdjustedDuringButtonHold = false;
 	wheelDeltaRemainder = 0;
@@ -284,6 +285,11 @@ ZoominatorController::ZoominatorController()
 	tickTimer.setInterval(16);
 	tickTimer.setTimerType(Qt::PreciseTimer);
 	connect(&tickTimer, &QTimer::timeout, this, &ZoominatorController::onTick);
+#if defined(__linux__)
+	focusTimer.setInterval(16);
+	focusTimer.setTimerType(Qt::PreciseTimer);
+	connect(&focusTimer, &QTimer::timeout, this, &ZoominatorController::tickFocusZone);
+#endif
 }
 
 ZoominatorController::~ZoominatorController()
@@ -552,7 +558,7 @@ void ZoominatorController::restoreRecoveryIfNeeded()
 
 void ZoominatorController::requestRecoveryRestore()
 {
-	if (shuttingDown || !recoveryActive)
+	if (shuttingDown || !recoveryActive || focusItem)
 		return;
 	restoreRecoveryIfNeeded();
 }
@@ -562,6 +568,12 @@ void ZoominatorController::frontendEventCallback(enum obs_frontend_event event, 
 	auto *ctl = static_cast<ZoominatorController *>(data);
 	if (!ctl || ctl->shuttingDown)
 		return;
+
+	if (event == OBS_FRONTEND_EVENT_EXIT)
+		ctl->focusTimer.stop();
+	if (event == OBS_FRONTEND_EVENT_SCENE_CHANGED || event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING ||
+	    event == OBS_FRONTEND_EVENT_EXIT)
+		ctl->finishFocusZoom();
 
 	if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING || event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED ||
 	    event == OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED) {
@@ -622,6 +634,7 @@ void ZoominatorController::initialize()
 	obs_frontend_add_event_callback(frontendEventCallback, this);
 	obs_add_tick_callback(videoTickCallback, this);
 	tickCallbackAdded = true;
+	refreshFocusZones();
 	QTimer::singleShot(1500, this, [this]() { installHooks(); });
 	QTimer::singleShot(3000, this, [this]() { requestRecoveryRestore(); });
 	QTimer::singleShot(5000, this, [this]() { cleanup_legacy_marker_items_all_scenes(markerSource); });
@@ -629,6 +642,8 @@ void ZoominatorController::initialize()
 
 void ZoominatorController::shutdown()
 {
+	focusTimer.stop();
+	finishFocusZoom();
 	shuttingDown = true;
 	/* Must come first: obs_remove_tick_callback blocks until any in-flight tick
 	 * returns, so after this the graphics thread can no longer touch our state
@@ -705,6 +720,9 @@ void ZoominatorController::loadSettings()
 	mouseIdleTimeoutMs = 0;
 	portraitCover = true;
 	zoomWithinItemBounds = false;
+	autoZoom = false;
+	focusCapture.clear();
+	focusZone = QRectF(25.0, 25.0, 50.0, 50.0);
 	showCursorMarker = false;
 	showMarkerWhenNotZoomed = false;
 	markerOnlyOnClick = true;
@@ -900,6 +918,15 @@ void ZoominatorController::loadSettings()
 		portraitCover = obs_data_get_bool(data, "portrait_cover");
 	if (obs_data_has_user_value(data, "zoom_within_item_bounds"))
 		zoomWithinItemBounds = obs_data_get_bool(data, "zoom_within_item_bounds");
+	autoZoom = obs_data_get_bool(data, "focus_auto_zoom");
+	focusCapture = getStr("focus_capture");
+	if (obs_data_has_user_value(data, "focus_right_pct")) {
+		const double left = clampd(obs_data_get_double(data, "focus_left_pct"), 0.0, 100.0);
+		const double top = clampd(obs_data_get_double(data, "focus_top_pct"), 0.0, 100.0);
+		const double right = clampd(obs_data_get_double(data, "focus_right_pct"), 0.0, 100.0);
+		const double bottom = clampd(obs_data_get_double(data, "focus_bottom_pct"), 0.0, 100.0);
+		focusZone = QRectF(left, top, right - left, bottom - top);
+	}
 	if (obs_data_has_user_value(data, "show_cursor_marker"))
 		showCursorMarker = obs_data_get_bool(data, "show_cursor_marker");
 	if (obs_data_has_user_value(data, "show_marker_when_not_zoomed"))
@@ -997,6 +1024,12 @@ void ZoominatorController::saveSettings()
 	obs_data_set_int(data, "mouse_idle_timeout_ms", mouseIdleTimeoutMs);
 	obs_data_set_bool(data, "portrait_cover", portraitCover);
 	obs_data_set_bool(data, "zoom_within_item_bounds", zoomWithinItemBounds);
+	obs_data_set_bool(data, "focus_auto_zoom", autoZoom);
+	obs_data_set_string(data, "focus_capture", focusCapture.toUtf8().constData());
+	obs_data_set_double(data, "focus_left_pct", focusZone.left());
+	obs_data_set_double(data, "focus_top_pct", focusZone.top());
+	obs_data_set_double(data, "focus_right_pct", focusZone.right());
+	obs_data_set_double(data, "focus_bottom_pct", focusZone.bottom());
 	obs_data_set_bool(data, "show_cursor_marker", showCursorMarker);
 	obs_data_set_bool(data, "show_marker_when_not_zoomed", showMarkerWhenNotZoomed);
 	obs_data_set_bool(data, "marker_only_on_click", true);
@@ -1047,6 +1080,7 @@ void ZoominatorController::ensureTicking(bool on)
 
 void ZoominatorController::startZoomIn()
 {
+	finishFocusZoom();
 	markRecoveryActive();
 	lastTickMs = 0;
 	pendingFinish.store(false, std::memory_order_release);
@@ -1060,6 +1094,7 @@ void ZoominatorController::startZoomIn()
 
 void ZoominatorController::startZoomOut()
 {
+	finishFocusZoom();
 	lastTickMs = 0;
 	animDir.store(-1, std::memory_order_relaxed);
 	tickingWanted.store(true, std::memory_order_release);
@@ -2130,6 +2165,24 @@ void ZoominatorController::refreshCaptureTargets(qint64 nowMs)
 }
 
 #if defined(__linux__)
+static bool pipewire_cursor_position(obs_source_t *source, int &x, int &y)
+{
+	const char *id = source ? obs_source_get_id(source) : nullptr;
+	if (!id || !QString::fromUtf8(id).startsWith(QStringLiteral("pipewire-")))
+		return false;
+
+	uint8_t storage[256];
+	calldata_t params;
+	calldata_init_fixed(&params, storage, sizeof(storage));
+	if (!proc_handler_call(obs_source_get_proc_handler(source), "get_cursor_position", &params) ||
+	    !calldata_bool(&params, "valid"))
+		return false;
+
+	x = (int)calldata_int(&params, "x");
+	y = (int)calldata_int(&params, "y");
+	return true;
+}
+
 bool ZoominatorController::mapPipeWireCursor(obs_scene_t *scene, int &x, int &y, float &sx, float &sy) const
 {
 	if (!scene)
@@ -2143,17 +2196,8 @@ bool ZoominatorController::mapPipeWireCursor(obs_scene_t *scene, int &x, int &y,
 			continue;
 
 		obs_source_t *source = obs_sceneitem_get_source(state.item);
-		if (!source)
-			continue;
-		const char *id = obs_source_get_id(source);
-		if (!id || !QString::fromUtf8(id).startsWith(QStringLiteral("pipewire-")))
-			continue;
-
-		uint8_t storage[256];
-		calldata_t params;
-		calldata_init_fixed(&params, storage, sizeof(storage));
-		if (!proc_handler_call(obs_source_get_proc_handler(source), "get_cursor_position", &params) ||
-		    !calldata_bool(&params, "valid"))
+		int cx = 0, cy = 0;
+		if (!pipewire_cursor_position(source, cx, cy))
 			continue;
 
 		const auto &orig = state.orig;
@@ -2170,8 +2214,6 @@ bool ZoominatorController::mapPipeWireCursor(obs_scene_t *scene, int &x, int &y,
 		map.scaleY = orig.effectiveScale.y;
 		map.rotDeg = orig.rot;
 
-		const int cx = (int)calldata_int(&params, "x");
-		const int cy = (int)calldata_int(&params, "y");
 		double mx = 0.0, my = 0.0;
 		bool inside = false;
 		if (zoominator::capture_map_cursor(map, cx, cy, mx, my, inside) && inside) {
@@ -2183,6 +2225,146 @@ bool ZoominatorController::mapPipeWireCursor(obs_scene_t *scene, int &x, int &y,
 		}
 	}
 	return false;
+}
+#endif
+
+void ZoominatorController::refreshFocusZones()
+{
+	focusTimer.stop();
+	finishFocusZoom();
+#if defined(__linux__)
+	if (!shuttingDown && autoZoom && focusZone.isValid() && includedSources.contains(focusCapture))
+		focusTimer.start();
+#endif
+}
+
+static void set_focus_crop_and_scale(obs_scene_t *scene, obs_sceneitem_t *item, const obs_sceneitem_crop &crop,
+				     const vec2 &scale)
+{
+	struct Update {
+		obs_sceneitem_t *item;
+		const obs_sceneitem_crop &crop;
+		const vec2 &scale;
+	} update{item, crop, scale};
+	obs_scene_atomic_update(
+		scene,
+		[](void *data, obs_scene_t *scene) {
+			const auto &update = *static_cast<const Update *>(data);
+			if (obs_sceneitem_get_scene(update.item) != scene)
+				return;
+			obs_sceneitem_defer_update_begin(update.item);
+			obs_sceneitem_set_crop(update.item, &update.crop);
+			obs_sceneitem_set_scale(update.item, &update.scale);
+			obs_sceneitem_defer_update_end(update.item);
+		},
+		&update);
+}
+
+void ZoominatorController::finishFocusZoom()
+{
+	focusCandidate = nullptr;
+	focusDwell.invalidate();
+	if (!focusItem)
+		return;
+
+	set_focus_crop_and_scale(obs_scene_from_source(focusScene), focusItem, focusOriginal.crop, focusOriginal.scale);
+	focusItem = nullptr;
+	focusScene = nullptr;
+	focusProgress = 0.0;
+	const bool followEnabled = followMouseRuntimeEnabled;
+	clearRecoveryActive();
+	followMouseRuntimeEnabled = followEnabled;
+}
+
+#if defined(__linux__)
+void ZoominatorController::tickFocusZone()
+{
+	// Manual gestures own the scene transforms until their animation is over.
+	if (tickingWanted.load(std::memory_order_acquire) || zoomAdjustButtonHeld ||
+	    (recoveryActive && !focusItem) || zoomFactor <= 1.0) {
+		finishFocusZoom();
+		return;
+	}
+
+	OBSSourceAutoRelease currentScene = obs_frontend_get_current_scene();
+	obs_scene_t *scene = obs_scene_from_source(currentScene);
+	OBSSceneItem item = scene ? obs_scene_find_source(scene, focusCapture.toUtf8().constData()) : nullptr;
+	if (!item || !obs_sceneitem_visible(item) ||
+	    (focusItem && (focusItem.Get() != item.Get() || focusScene.Get() != currentScene.Get()))) {
+		finishFocusZoom();
+		return;
+	}
+
+	obs_source_t *source = obs_sceneitem_get_source(item);
+	const int w = (int)obs_source_get_width(source);
+	const int h = (int)obs_source_get_height(source);
+	const QSize captureSize(w, h);
+	if (focusItem && captureSize != focusCaptureSize) {
+		finishFocusZoom();
+		return;
+	}
+	const OrigState original = focusItem ? focusOriginal : readSceneItemTransform(item);
+	const obs_sceneitem_crop &base = original.crop;
+	int x = 0, y = 0;
+	const bool inside = w > 0 && h > 0 && pipewire_cursor_position(source, x, y) && x >= base.left &&
+			    y >= base.top && x < w - base.right && y < h - base.bottom &&
+			    x * 100.0 >= focusZone.left() * w && x * 100.0 < focusZone.right() * w &&
+			    y * 100.0 >= focusZone.top() * h && y * 100.0 < focusZone.bottom() * h;
+
+	if (!focusItem) {
+		if (!inside) {
+			focusCandidate = nullptr;
+			focusDwell.invalidate();
+			return;
+		}
+		if (focusCandidate.Get() != item.Get()) {
+			focusCandidate = item;
+			focusDwell.start();
+			return;
+		}
+		static constexpr qint64 kFocusDwellMs = 200;
+		if (focusDwell.elapsed() < kFocusDwellMs)
+			return;
+
+		focusItem = item;
+		focusScene = currentScene.Get();
+		focusOriginal = original;
+		focusLastCrop = base;
+		focusCaptureSize = captureSize;
+		const QString key = sceneItemKey(item);
+		if (!key.isEmpty())
+			recoveryTransforms.insert(key, original);
+		const bool followEnabled = followMouseRuntimeEnabled;
+		markRecoveryActive();
+		followMouseRuntimeEnabled = followEnabled;
+		focusFrame.start();
+		return;
+	}
+
+	const auto duration = std::max(1, inside ? animInMs : animOutMs);
+	const double step = std::min<qint64>(focusFrame.restart(), 50) / (double)duration;
+	focusProgress = clampd(focusProgress + (inside ? step : -step), 0.0, 1.0);
+	if (!inside && focusProgress <= 0.0) {
+		finishFocusZoom();
+		return;
+	}
+
+	const double zoom = 1.0 + (zoomFactor - 1.0) * smoothstep(focusProgress);
+	const QPointF center = focusZone.center();
+	zoominator::ItemCrop crop;
+	if (!zoominator::box_zoom_crop(w, h, {base.left, base.top, base.right, base.bottom}, zoom,
+				      center.x() * w / 100.0, center.y() * h / 100.0, crop))
+		return;
+	if (crop.l == focusLastCrop.left && crop.t == focusLastCrop.top && crop.r == focusLastCrop.right &&
+	    crop.b == focusLastCrop.bottom)
+		return;
+
+	// Preserve the original scaled width and height before OBS applies its bounds and alignment.
+	vec2 scale = original.scale;
+	scale.x *= (float)(w - base.left - base.right) / (float)(w - crop.l - crop.r);
+	scale.y *= (float)(h - base.top - base.bottom) / (float)(h - crop.t - crop.b);
+	focusLastCrop = {crop.l, crop.t, crop.r, crop.b};
+	set_focus_crop_and_scale(scene, item, focusLastCrop, scale);
 }
 #endif
 

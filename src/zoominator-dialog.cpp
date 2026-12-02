@@ -633,6 +633,42 @@ void ZoominatorDialog::buildUi()
 		addPage(page, T("Dialog.Tab.Sources"));
 	}
 
+#if defined(__linux__)
+	{
+		auto *page = new QWidget;
+		auto *lay = new QVBoxLayout(page);
+		lay->setContentsMargins(20, 20, 20, 20);
+		lay->setSpacing(10);
+
+		chkAutoZoom = new QCheckBox(T("Dialog.Focus.AutoZoom"), page);
+		lay->addWidget(chkAutoZoom);
+
+		cmbFocusCapture = new QComboBox(page);
+		lay->addWidget(mkField(T("Dialog.Focus.Capture"), cmbFocusCapture));
+
+		auto *help = new QLabel(T("Dialog.Focus.Help"), page);
+		help->setWordWrap(true);
+		lay->addWidget(help);
+
+		auto *edges = new QHBoxLayout;
+		auto makeEdge = [&](const char *label) {
+			auto *spin = new QDoubleSpinBox(page);
+			spin->setDecimals(1);
+			spin->setRange(0.0, 100.0);
+			spin->setSuffix(T("Unit.Percent"));
+			edges->addWidget(mkField(T(label), spin), 1);
+			return spin;
+		};
+		spFocusLeft = makeEdge("Dialog.Focus.Left");
+		spFocusTop = makeEdge("Dialog.Focus.Top");
+		spFocusRight = makeEdge("Dialog.Focus.Right");
+		spFocusBottom = makeEdge("Dialog.Focus.Bottom");
+		lay->addLayout(edges);
+		lay->addStretch(1);
+		addPage(wrapScrollable(page), T("Dialog.Tab.FocusZones"));
+	}
+#endif
+
 	connect(tabBar, &QTabBar::currentChanged, pages, &QStackedWidget::setCurrentIndex);
 
 	panelFooter = new QFrame(panel);
@@ -800,6 +836,11 @@ void ZoominatorDialog::populateSourcesTab()
 	QStringList names = sourceMap.keys();
 	names.sort(Qt::CaseInsensitive);
 
+	const QString selectedCapture = cmbFocusCapture ? cmbFocusCapture->currentData().toString() : QString();
+	if (cmbFocusCapture) {
+		cmbFocusCapture->clear();
+		cmbFocusCapture->addItem(T("Dialog.Focus.SelectCapture"), QString());
+	}
 	for (const QString &name : names) {
 		const QString kind = friendlySourceKind(sourceMap.value(name));
 		const QString label = kind.isEmpty() ? name : QStringLiteral("%1  [%2]").arg(name, kind);
@@ -808,7 +849,12 @@ void ZoominatorDialog::populateSourcesTab()
 		litem->setData(Qt::UserRole, name);
 		litem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsUserCheckable);
 		litem->setCheckState(included.contains(name) ? Qt::Checked : Qt::Unchecked);
+
+		if (cmbFocusCapture && sourceMap.value(name).startsWith(QStringLiteral("pipewire-")))
+			cmbFocusCapture->addItem(label, name);
 	}
+	if (cmbFocusCapture)
+		cmbFocusCapture->setCurrentIndex(std::max(0, cmbFocusCapture->findData(selectedCapture)));
 }
 
 void ZoominatorDialog::populateSources()
@@ -967,6 +1013,15 @@ void ZoominatorDialog::loadFromController()
 		lstSources->clear();
 	populateSourcesTab();
 
+	if (chkAutoZoom) {
+		chkAutoZoom->setChecked(c.autoZoom);
+		cmbFocusCapture->setCurrentIndex(std::max(0, cmbFocusCapture->findData(c.focusCapture)));
+		spFocusLeft->setValue(c.focusZone.left());
+		spFocusTop->setValue(c.focusZone.top());
+		spFocusRight->setValue(c.focusZone.right());
+		spFocusBottom->setValue(c.focusZone.bottom());
+	}
+
 	loading = false;
 }
 
@@ -1032,9 +1087,22 @@ void ZoominatorDialog::applyToController()
 		}
 	}
 
+	const char *status = "Dialog.SettingsApplied";
+	if (chkAutoZoom) {
+		c.autoZoom = chkAutoZoom->isChecked();
+		c.focusCapture = cmbFocusCapture->currentData().toString();
+		const double left = spFocusLeft->value();
+		const double top = spFocusTop->value();
+		c.focusZone = QRectF(left, top, spFocusRight->value() - left, spFocusBottom->value() - top);
+		if (c.autoZoom && !c.focusZone.isValid())
+			status = "Dialog.Focus.InvalidEdges";
+		else if (c.autoZoom && !c.includedSources.contains(c.focusCapture))
+			status = "Dialog.Focus.IncludeCapture";
+	}
+	c.refreshFocusZones();
 	c.saveSettings();
 	c.rebuildRuntimeHooks();
-	lblStatus->setText(T("Dialog.SettingsApplied"));
+	lblStatus->setText(T(status));
 }
 
 void ZoominatorDialog::testZoom()

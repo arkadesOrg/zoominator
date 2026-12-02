@@ -103,6 +103,12 @@ private:
 	QCheckBox *chkDebug = nullptr;
 
 	QListWidget *lstSources = nullptr;
+	QCheckBox *chkAutoZoom = nullptr;
+	QComboBox *cmbFocusCapture = nullptr;
+	QDoubleSpinBox *spFocusLeft = nullptr;
+	QDoubleSpinBox *spFocusTop = nullptr;
+	QDoubleSpinBox *spFocusRight = nullptr;
+	QDoubleSpinBox *spFocusBottom = nullptr;
 
 	QLabel *lblStatus = nullptr;
 	QPushButton *btnRefresh = nullptr;

@@ -2,6 +2,7 @@
 
 #include <obs-module.h>
 #include <obs-frontend-api.h>
+#include <obs.hpp>
 
 #include <QObject>
 #include <QPointer>
@@ -10,6 +11,8 @@
 #include <QSocketNotifier>
 #include <QTimer>
 #include <QElapsedTimer>
+#include <QRectF>
+#include <QSize>
 #include <QString>
 #include <QHash>
 #include <atomic>
@@ -66,6 +69,7 @@ public:
 	void loadSettings();
 	void notifySettingsChanged();
 	void rebuildRuntimeHooks();
+	void refreshFocusZones();
 
 	QString screenKey;
 	QString hotkeySequence;
@@ -114,6 +118,9 @@ public:
 	bool debug = false;
 
 	QSet<QString> includedSources;
+	bool autoZoom = false;
+	QString focusCapture;
+	QRectF focusZone{25.0, 25.0, 50.0, 50.0};
 
 signals:
 	void settingsChanged();
@@ -130,6 +137,10 @@ private:
 	QString configPath() const;
 
 	void ensureTicking(bool on);
+	void finishFocusZoom();
+#if defined(__linux__)
+	void tickFocusZone();
+#endif
 	void startZoomIn();
 	void startZoomOut();
 	void resetState();
@@ -286,6 +297,17 @@ private:
 		vec2 lastAppliedPos{};
 		vec2 lastAppliedScale{};
 	};
+
+	QTimer focusTimer;
+	QElapsedTimer focusDwell;
+	QElapsedTimer focusFrame;
+	OBSSceneItem focusCandidate;
+	OBSSceneItem focusItem;
+	OBSSource focusScene;
+	OrigState focusOriginal;
+	obs_sceneitem_crop focusLastCrop{};
+	QSize focusCaptureSize;
+	double focusProgress = 0.0;
 
 	QString sceneItemKey(obs_sceneitem_t *item) const;
 	OrigState readSceneItemTransform(obs_sceneitem_t *item) const;
