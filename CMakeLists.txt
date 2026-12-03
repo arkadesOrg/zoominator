@@ -57,7 +57,10 @@ endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   find_package(Qt6 REQUIRED COMPONENTS DBus)
   target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE Qt6::DBus)
-  target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/wayland-shortcuts.cpp src/wayland-shortcuts.hpp)
+  target_sources(
+    ${CMAKE_PROJECT_NAME}
+    PRIVATE src/wayland-shortcuts.cpp src/wayland-shortcuts.hpp src/pointinator-input.cpp src/pointinator-input.hpp
+  )
 endif()
 
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE

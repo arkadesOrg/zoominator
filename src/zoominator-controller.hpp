@@ -39,6 +39,7 @@ struct _XDisplay;
 
 class ZoominatorDialog;
 class WaylandShortcuts;
+class PointinatorInput;
 
 class ZoominatorController final : public QObject {
 	Q_OBJECT
@@ -76,6 +77,7 @@ public:
 	QString hotkeyMode;
 	QString followToggleHotkeySequence;
 	bool waylandShortcutsEnabled = false;
+	bool pointinatorInputEnabled = false;
 
 	QString triggerType;
 	QString mouseButton;
@@ -379,6 +381,8 @@ private:
 	_XDisplay *xiDisplay = nullptr;
 	int xiOpcode = 0;
 	WaylandShortcuts *waylandShortcuts = nullptr;
+	PointinatorInput *pointinatorInput = nullptr;
+	QElapsedTimer pointinatorLogTimer;
 	QSocketNotifier *xiNotifier = nullptr;
 	bool linuxWheelZoomGrabInstalled = false;
 	void processXInput2Events();

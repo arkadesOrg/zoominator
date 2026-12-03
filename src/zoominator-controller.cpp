@@ -45,6 +45,7 @@
 
 #ifdef __linux__
 #include "wayland-shortcuts.hpp"
+#include "pointinator-input.hpp"
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -665,6 +666,8 @@ void ZoominatorController::shutdown()
 #if defined(__linux__)
 	if (waylandShortcuts)
 		waylandShortcuts->setEnabled(false);
+	if (pointinatorInput)
+		pointinatorInput->setEnabled(false);
 #endif
 	/* Must come first: obs_remove_tick_callback blocks until any in-flight tick
 	 * returns, so after this the graphics thread can no longer touch our state
@@ -707,6 +710,7 @@ void ZoominatorController::loadSettings()
 {
 	screenKey.clear();
 	waylandShortcutsEnabled = false;
+	pointinatorInputEnabled = false;
 
 	hotkeySequence = QStringLiteral("Ctrl+F1");
 	hotkeyMode = QStringLiteral("hold");
@@ -778,6 +782,7 @@ void ZoominatorController::loadSettings()
 	hotkeyMode = getStr("hotkey_mode");
 	followToggleHotkeySequence = getStr("follow_toggle_hotkey");
 	waylandShortcutsEnabled = obs_data_get_bool(data, "wayland_shortcuts");
+	pointinatorInputEnabled = obs_data_get_bool(data, "pointinator_input");
 	if (hotkeyMode != "toggle")
 		hotkeyMode = "hold";
 
@@ -1022,6 +1027,7 @@ bool ZoominatorController::saveSettings()
 	obs_data_set_string(data, "hotkey_mode", hotkeyMode.toUtf8().constData());
 	obs_data_set_string(data, "follow_toggle_hotkey", followToggleHotkeySequence.toUtf8().constData());
 	obs_data_set_bool(data, "wayland_shortcuts", waylandShortcutsEnabled);
+	obs_data_set_bool(data, "pointinator_input", pointinatorInputEnabled);
 
 	obs_data_set_string(data, "trigger_type", triggerType.toUtf8().constData());
 	obs_data_set_string(data, "mouse_button", mouseButton.toUtf8().constData());
@@ -3700,13 +3706,15 @@ void ZoominatorController::onTick()
 	float sx = 0.0f, sy = 0.0f;
 	bool insideNow = false;
 	refreshCaptureTargets(QDateTime::currentMSecsSinceEpoch());
-	bool mappedNow;
+	bool mappedNow = false;
 #if defined(__linux__)
-	if (QGuiApplication::platformName().startsWith(QStringLiteral("wayland"), Qt::CaseInsensitive)) {
+	const bool nativeWayland = WaylandShortcuts::isNativeWayland();
+	if (nativeWayland || (waylandShortcutsEnabled && WaylandShortcuts::isWaylandSession())) {
 		mappedNow = mapPipeWireCursor(sceneSource ? obs_scene_from_source(sceneSource) : nullptr, cx, cy,
 					      sx, sy);
 		insideNow = mappedNow;
-	} else
+	}
+	if (!nativeWayland && !mappedNow)
 #endif
 	{
 		mappedNow = getCursorPos(cx, cy) && mapCursorToScenePixels(cx, cy, sx, sy, insideNow);
@@ -5068,26 +5076,46 @@ bool ZoominatorController::needsMouseHook() const
 void ZoominatorController::installHooks()
 {
 #if defined(__linux__)
-	if (QGuiApplication::platformName().startsWith(QStringLiteral("wayland"), Qt::CaseInsensitive)) {
-		if (!waylandShortcuts && waylandShortcutsEnabled) {
+	const bool waylandSession = WaylandShortcuts::isWaylandSession();
+	if (!pointinatorInput && pointinatorInputEnabled && waylandSession) {
+		pointinatorInput = new PointinatorInput(this);
+		connect(pointinatorInput, &PointinatorInput::frameReceived, this, [this](const PointinatorFrame &frame) {
+			if (!debug || (pointinatorLogTimer.isValid() && pointinatorLogTimer.elapsed() < 1000))
+				return;
+			pointinatorLogTimer.start();
+			blog(LOG_INFO, "[Zoominator] Pointinator: received a %s frame.",
+			     frame.device == PointinatorFrame::Device::Pen ? "pen" : "mouse");
+		});
+	}
+	if (pointinatorInput)
+		pointinatorInput->setEnabled(pointinatorInputEnabled && waylandSession);
+
+	const bool usePortal = waylandShortcutsEnabled && waylandSession;
+	if (WaylandShortcuts::isNativeWayland() || usePortal) {
+		if (!waylandShortcuts && usePortal) {
 			waylandShortcuts = new WaylandShortcuts(this);
 			connect(waylandShortcuts, &WaylandShortcuts::zoomPressed, this, [this](bool pressed) {
 				if (shuttingDown)
 					return;
+				logi(debug, "[Zoominator] Wayland zoom shortcut %s.", pressed ? "pressed" : "released");
 				if (pressed)
 					onTriggerDown();
 				else if (zoomPressed)
 					onTriggerUp();
 			});
 			connect(waylandShortcuts, &WaylandShortcuts::toggleFollow, this, [this]() {
-				if (!shuttingDown)
+				if (!shuttingDown) {
+					logi(debug, "[Zoominator] Wayland follow shortcut pressed.");
 					toggleFollowMouseRuntime();
+				}
 			});
 		}
 		if (waylandShortcuts)
-			waylandShortcuts->setEnabled(waylandShortcutsEnabled);
+			waylandShortcuts->setEnabled(usePortal);
 		return;
 	}
+	if (waylandShortcuts)
+		waylandShortcuts->setEnabled(false);
 #endif
 
 	if (!needsKeyboardHook() && !needsMouseHook())

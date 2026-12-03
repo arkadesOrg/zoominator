@@ -15,6 +15,8 @@ public:
 	explicit WaylandShortcuts(QObject *parent);
 	~WaylandShortcuts() override;
 
+	static bool isNativeWayland();
+	static bool isWaylandSession();
 	void setEnabled(bool enabled);
 
 signals:

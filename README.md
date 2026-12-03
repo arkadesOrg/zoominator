@@ -218,3 +218,35 @@ git add --renormalize .
 git commit -m "Normalize line endings for Unix scripts"
 git push
 ```
+
+## Pointinator input interface
+
+Pointinator owns `org.arkades.Pointinator` on the session D-Bus. Its object at
+`/org/arkades/Pointinator` implements `org.arkades.Pointinator.Input1`.
+
+| Message | D-Bus signature | Behavior |
+| --- | --- | --- |
+| `Start` | `o` → empty | The caller supplies a unique session object path under `/org/arkades/Pointinator/sessions/`. Pointinator associates it with the caller's unique D-Bus name and starts sending frames after a successful reply. |
+| `Stop` | `o` → empty | End that caller's session. Stopping an already-ended session is harmless. |
+| `InputFrame` | `tsdda{sv}` | A signal emitted at the session path and addressed only to its caller. The fields are monotonic time in microseconds, output name, output-local logical X and Y, and a dictionary of changes. |
+
+The output name identifies a compositor output, for example `DP-1`. The top-left
+corner is `(0, 0)`. Positions use logical pixels before capture scaling or
+cropping. The timestamp must be nondecreasing within a session.
+
+| Dictionary key | D-Bus type | Meaning |
+| --- | --- | --- |
+| `device` | `s` | Required on each frame. `mouse` or `pen`. |
+| `button` and `pressed` | `s`, `b` | Optional pair for a button change. Suggested names are `left`, `middle`, `right`, `back`, and `forward`. |
+| `tip_down` | `b` | Optional pen-tip contact change. |
+| `pressure` | `u` | Optional pen pressure change on a scale from 0 to 65535. |
+
+Absent keys mean no change. Pointinator should include the current tip and pressure
+state in the first pen frame and drop the session if its caller disconnects.
+Motion-only frames can carry just `device`. Pointinator must continue delivering
+normal input to Wayland applications.
+
+In Zoominator, enable **Trigger → Enable Pointinator input** and click **Apply**.
+Enable debug logging to verify delivery in the OBS log. This endpoint delivers
+typed input frames inside Zoominator. Zoom behavior can subscribe to those frames
+in a follow-up.

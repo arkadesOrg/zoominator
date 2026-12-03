@@ -62,9 +62,20 @@ WaylandShortcuts::~WaylandShortcuts()
 	stop();
 }
 
+bool WaylandShortcuts::isNativeWayland()
+{
+	return QGuiApplication::platformName().startsWith(QStringLiteral("wayland"), Qt::CaseInsensitive);
+}
+
+bool WaylandShortcuts::isWaylandSession()
+{
+	return isNativeWayland() || qEnvironmentVariable("XDG_SESSION_TYPE").compare(QStringLiteral("wayland"),
+										    Qt::CaseInsensitive) == 0;
+}
+
 void WaylandShortcuts::setEnabled(bool on)
 {
-	if (enabled == on)
+	if (enabled == on && (!on || bus.isConnected()))
 		return;
 	enabled = on;
 	if (on)
@@ -150,8 +161,17 @@ void WaylandShortcuts::response(uint code, const QVariantMap &results, const QDB
 	if (!sessionPath.isEmpty()) {
 		const auto assigned = qdbus_cast<QList<Shortcut>>(results.value(QStringLiteral("shortcuts")));
 		bound = !assigned.isEmpty();
-		if (!bound)
+		if (!bound) {
 			fail(QStringLiteral("the portal returned no shortcuts"));
+			return;
+		}
+
+		for (const auto &shortcut : assigned) {
+			const QString trigger =
+				shortcut.properties.value(QStringLiteral("trigger_description")).toString();
+			blog(LOG_INFO, "[Zoominator] Wayland shortcut %s: %s", shortcut.id.toUtf8().constData(),
+			     trigger.isEmpty() ? "(no trigger reported)" : trigger.toUtf8().constData());
+		}
 		return;
 	}
 

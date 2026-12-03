@@ -2,6 +2,7 @@
 #include "zoominator-controller.hpp"
 #if defined(__linux__)
 #include "focus-zones-widget.hpp"
+#include "wayland-shortcuts.hpp"
 #endif
 
 #include <obs-module.h>
@@ -269,10 +270,13 @@ void ZoominatorDialog::obsSourceChanged(void *data, struct calldata *)
 void ZoominatorDialog::buildUi()
 {
 #if defined(__linux__)
-	const bool usePortal = QGuiApplication::platformName().startsWith(QStringLiteral("wayland"), Qt::CaseInsensitive);
+	const bool nativeWayland = WaylandShortcuts::isNativeWayland();
+	const bool offerPortal = WaylandShortcuts::isWaylandSession();
 #else
-	constexpr bool usePortal = false;
+	constexpr bool nativeWayland = false;
+	constexpr bool offerPortal = false;
 #endif
+	QWidget *followField = nullptr;
 	auto *root = new QVBoxLayout(this);
 	root->setContentsMargins(12, 12, 12, 12);
 	root->setSpacing(0);
@@ -337,9 +341,8 @@ void ZoominatorDialog::buildUi()
 			h->addWidget(editFollowToggleHotkey, 1);
 			h->addWidget(btnClearFollowToggleHotkey);
 		}
-		auto *followField = mkField(T("Dialog.FollowToggleHotkey"), followHkRow);
+		followField = mkField(T("Dialog.FollowToggleHotkey"), followHkRow);
 		lay->addWidget(followField);
-		followField->setVisible(!usePortal);
 
 		lay->addStretch(1);
 		lay->addSpacing(16);
@@ -365,13 +368,15 @@ void ZoominatorDialog::buildUi()
 		cmbTrigger->addItem(T("Dialog.Trigger.MouseButton"), "mouse");
 		auto *triggerField = mkField(T("Dialog.TriggerType"), cmbTrigger);
 		lay->addWidget(triggerField);
-		triggerField->setVisible(!usePortal);
-		if (usePortal) {
+		if (offerPortal) {
 			chkWaylandShortcuts = new QCheckBox(T("Dialog.WaylandShortcuts"), page);
 			lay->addWidget(chkWaylandShortcuts);
 			auto *help = new QLabel(T("Dialog.WaylandShortcuts.Help"), page);
 			help->setWordWrap(true);
 			lay->addWidget(help);
+			chkPointinatorInput = new QCheckBox(T("Dialog.PointinatorInput"), page);
+			chkPointinatorInput->setToolTip(T("Dialog.PointinatorInput.Help"));
+			lay->addWidget(chkPointinatorInput);
 		}
 		lay->addSpacing(16);
 
@@ -451,12 +456,19 @@ void ZoominatorDialog::buildUi()
 		lay->addStretch(1);
 		addPage(wrapScrollable(page), T("Dialog.Tab.Trigger"));
 
-		connect(cmbTrigger, &QComboBox::currentIndexChanged, this, [this](int) {
-			const bool isMouse = (cmbTrigger->currentData().toString() == "mouse");
-			rowHotkeyWidget->setVisible(!chkWaylandShortcuts && !isMouse);
-			rowMouseWidget->setVisible(!chkWaylandShortcuts && isMouse);
-			rowModifiersWidget->setVisible(!chkWaylandShortcuts && isMouse);
-		});
+		const auto updateTriggerFields = [this, nativeWayland, triggerField, followField]() {
+			const bool portal = nativeWayland || (chkWaylandShortcuts && chkWaylandShortcuts->isChecked());
+			const bool mouse = cmbTrigger->currentData().toString() == "mouse";
+			triggerField->setVisible(!portal);
+			followField->setVisible(!portal);
+			rowHotkeyWidget->setVisible(!portal && !mouse);
+			rowMouseWidget->setVisible(!portal && mouse);
+			rowModifiersWidget->setVisible(!portal && mouse);
+		};
+		connect(cmbTrigger, &QComboBox::currentIndexChanged, this, updateTriggerFields);
+		if (chkWaylandShortcuts)
+			connect(chkWaylandShortcuts, &QCheckBox::toggled, this, updateTriggerFields);
+		updateTriggerFields();
 	}
 
 	{
@@ -993,12 +1005,10 @@ void ZoominatorDialog::loadFromController()
 
 		editHotkey->setKeySequence(QKeySequence(c.hotkeySequence));
 
-		const bool isMouse = (c.triggerType == "mouse");
-		rowHotkeyWidget->setVisible(!chkWaylandShortcuts && !isMouse);
-		rowMouseWidget->setVisible(!chkWaylandShortcuts && isMouse);
-		rowModifiersWidget->setVisible(!chkWaylandShortcuts && isMouse);
 		if (chkWaylandShortcuts)
 			chkWaylandShortcuts->setChecked(c.waylandShortcutsEnabled);
+		if (chkPointinatorInput)
+			chkPointinatorInput->setChecked(c.pointinatorInputEnabled);
 	}
 
 	{
@@ -1053,6 +1063,8 @@ bool ZoominatorDialog::applySettings(bool updateRuntime)
 	c.followToggleHotkeySequence = editFollowToggleHotkey->keySequence().toString(QKeySequence::NativeText);
 	if (chkWaylandShortcuts)
 		c.waylandShortcutsEnabled = chkWaylandShortcuts->isChecked();
+	if (chkPointinatorInput)
+		c.pointinatorInputEnabled = chkPointinatorInput->isChecked();
 
 	c.triggerType = cmbTrigger->currentData().toString();
 	c.mouseButton = cmbMouseBtn->currentData().toString();

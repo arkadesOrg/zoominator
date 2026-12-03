@@ -70,6 +70,7 @@ private:
 
 	QComboBox *cmbTrigger = nullptr;
 	QCheckBox *chkWaylandShortcuts = nullptr;
+	QCheckBox *chkPointinatorInput = nullptr;
 	QKeySequenceEdit *editHotkey = nullptr;
 	QPushButton *btnClearHotkey = nullptr;
 	QComboBox *cmbMouseBtn = nullptr;
