@@ -805,7 +805,10 @@ void ZoominatorDialog::populateSourcesTab()
 						col2->map->insert(qname, id ? QString::fromUtf8(id) : QString());
 					}
 
-					if (obs_scene_t *sub = obs_scene_from_source(src))
+					obs_scene_t *sub = obs_sceneitem_is_group(item)
+								   ? obs_sceneitem_group_get_scene(item)
+								   : obs_scene_from_source(src);
+					if (sub)
 						Collector::visitScene(sub, col2);
 
 					return true;
@@ -1085,7 +1088,7 @@ bool ZoominatorDialog::applySettings(bool updateRuntime)
 		c.focusPreviewCapture = focusZonesWidget->editingCapture();
 		if (c.autoZoom) {
 			const auto hasUsableZone = [&](const auto &zone) {
-				return zone.valid() && (zone.capture.isEmpty() || c.includedSources.contains(zone.capture));
+				return zone.valid() && (!zone.capture.isEmpty() || !c.includedSources.isEmpty());
 			};
 			if (c.focusZones.empty())
 				status = "Dialog.Focus.AddZone";

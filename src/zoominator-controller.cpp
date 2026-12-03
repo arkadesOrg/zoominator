@@ -244,6 +244,33 @@ static void collect_live_scene_items(obs_scene_t *scene, std::vector<obs_sceneit
 	obs_scene_enum_items(scene, Ctx::enum_cb, &ctx);
 }
 
+// Visit captures in stacking order, including captures inside scenes and groups.
+static void visit_scene_items(obs_scene_t *scene, bool visibleOnly,
+			      const std::function<void(obs_sceneitem_t *)> &visit)
+{
+	if (!scene)
+		return;
+
+	struct Traversal {
+		bool visibleOnly;
+		const std::function<void(obs_sceneitem_t *)> &visit;
+	} traversal{visibleOnly, visit};
+	obs_scene_enum_items(
+		scene,
+		[](obs_scene_t *, obs_sceneitem_t *item, void *data) {
+			const auto &traversal = *static_cast<const Traversal *>(data);
+			if (traversal.visibleOnly && !obs_sceneitem_visible(item))
+				return true;
+			traversal.visit(item);
+			obs_source_t *source = obs_sceneitem_get_source(item);
+			obs_scene_t *child = obs_sceneitem_is_group(item) ? obs_sceneitem_group_get_scene(item)
+									: obs_scene_from_source(source);
+			visit_scene_items(child, traversal.visibleOnly, traversal.visit);
+			return true;
+		},
+		&traversal);
+}
+
 static bool scene_item_pointer_is_live(obs_scene_t *scene, obs_sceneitem_t *item)
 {
 	if (!scene || !item)
@@ -376,8 +403,8 @@ void ZoominatorController::applySceneItemTransform(obs_sceneitem_t *item, const 
 
 void ZoominatorController::loadRecoveryMap(obs_data_t *data)
 {
-	recoveryTransforms.clear();
-	if (!data)
+	pendingRecoveryTransforms.clear();
+	if (!data || !obs_data_get_bool(data, "recovery_active"))
 		return;
 
 	obs_data_array_t *arr = obs_data_get_array(data, "recovery_transforms");
@@ -408,7 +435,7 @@ void ZoominatorController::loadRecoveryMap(obs_data_t *data)
 			state.crop.right = (int)obs_data_get_int(row, "crop_right");
 			state.crop.bottom = (int)obs_data_get_int(row, "crop_bottom");
 			state.valid = true;
-			recoveryTransforms.insert(QString::fromUtf8(rawKey), state);
+			pendingRecoveryTransforms.insert(QString::fromUtf8(rawKey), state);
 		}
 
 		obs_data_release(row);
@@ -423,7 +450,10 @@ void ZoominatorController::saveRecoveryMap(obs_data_t *data)
 		return;
 
 	obs_data_array_t *arr = obs_data_array_create();
-	for (auto it = recoveryTransforms.constBegin(); it != recoveryTransforms.constEnd(); ++it) {
+	QHash<QString, OrigState> records = pendingRecoveryTransforms;
+	for (auto it = recoveryTransforms.cbegin(); it != recoveryTransforms.cend(); ++it)
+		records.insert(it.key(), it.value());
+	for (auto it = records.cbegin(); it != records.cend(); ++it) {
 		const OrigState &state = it.value();
 		if (!state.valid)
 			continue;
@@ -465,104 +495,51 @@ void ZoominatorController::scheduleSettingsSave(int delayMs)
 	});
 }
 
-void ZoominatorController::restoreRecoveryIfNeeded()
+bool ZoominatorController::restoreRecoveryItem(obs_sceneitem_t *item)
 {
-	if (!recoveryActive)
-		return;
+	if (pendingRecoveryTransforms.isEmpty())
+		return false;
 
-	if (recoveryTransforms.isEmpty()) {
-		clearRecoveryActive();
-		return;
-	}
+	const QString key = sceneItemKey(item);
+	if (key.isEmpty())
+		return false;
 
-	restoringRecovery = true;
-
-	obs_frontend_source_list scenes{};
-	obs_frontend_get_scenes(&scenes);
-
-	struct Ctx {
-		ZoominatorController *ctl = nullptr;
-		int restored = 0;
-		static void enumScene(obs_scene_t *scene, Ctx *ctx)
-		{
-			if (!scene || !ctx || !ctx->ctl)
-				return;
-			obs_scene_enum_items(
-				scene,
-				[](obs_scene_t *, obs_sceneitem_t *item, void *param) -> bool {
-					auto *ctx = static_cast<Ctx *>(param);
-					if (!ctx || !ctx->ctl || !item)
-						return true;
-
-					const QString key = ctx->ctl->sceneItemKey(item);
-					if (!key.isEmpty() && ctx->ctl->recoveryTransforms.contains(key)) {
-						ctx->ctl->applySceneItemTransform(
-							item, ctx->ctl->recoveryTransforms.value(key));
-						ctx->restored++;
-					} else {
-						obs_source_t *src = obs_sceneitem_get_source(item);
-						obs_scene_t *scene = obs_sceneitem_get_scene(item);
-						obs_source_t *sceneSource = scene ? obs_scene_get_source(scene)
-										  : nullptr;
-						const char *sceneName = sceneSource ? obs_source_get_name(sceneSource)
-										    : nullptr;
-						const char *sourceName = src ? obs_source_get_name(src) : nullptr;
-						if (sceneName && *sceneName && sourceName && *sourceName) {
-							const QString prefix =
-								QStringLiteral("%1::%2::")
-									.arg(QString::fromUtf8(sceneName))
-									.arg(QString::fromUtf8(sourceName));
-							QString matched;
-							for (auto it = ctx->ctl->recoveryTransforms.constBegin();
-							     it != ctx->ctl->recoveryTransforms.constEnd(); ++it) {
-								if (!it.key().startsWith(prefix))
-									continue;
-								if (!matched.isEmpty()) {
-									matched.clear();
-									break;
-								}
-								matched = it.key();
-							}
-							if (!matched.isEmpty()) {
-								ctx->ctl->applySceneItemTransform(
-									item,
-									ctx->ctl->recoveryTransforms.value(matched));
-								ctx->restored++;
-							}
-						}
-					}
-
-					obs_source_t *src = obs_sceneitem_get_source(item);
-					obs_scene_t *subScene = src ? obs_scene_from_source(src) : nullptr;
-					if (subScene)
-						Ctx::enumScene(subScene, ctx);
-
-					return true;
-				},
-				ctx);
+	auto match = pendingRecoveryTransforms.find(key);
+	if (match == pendingRecoveryTransforms.end()) {
+		const QString prefix = key.left(key.lastIndexOf(QStringLiteral("::")) + 2);
+		for (auto it = pendingRecoveryTransforms.begin(); it != pendingRecoveryTransforms.end(); ++it) {
+			if (!it.key().startsWith(prefix))
+				continue;
+			if (match != pendingRecoveryTransforms.end())
+				return false;
+			match = it;
 		}
-	};
-
-	Ctx ctx{this};
-	for (size_t i = 0; i < scenes.sources.num; i++) {
-		obs_source_t *sceneSource = scenes.sources.array[i];
-		obs_scene_t *scene = sceneSource ? obs_scene_from_source(sceneSource) : nullptr;
-		if (scene)
-			Ctx::enumScene(scene, &ctx);
 	}
+	if (match == pendingRecoveryTransforms.end())
+		return false;
 
-	obs_frontend_source_list_free(&scenes);
-
-	restoringRecovery = false;
-	if (ctx.restored > 0)
-		clearRecoveryActive();
+	applySceneItemTransform(item, match.value());
+	pendingRecoveryTransforms.erase(match);
+	return true;
 }
 
 void ZoominatorController::requestRecoveryRestore()
 {
-	if (shuttingDown || !recoveryActive || focusItem)
+	if (shuttingDown || pendingRecoveryTransforms.isEmpty() || focusItem ||
+	    tickingWanted.load(std::memory_order_acquire))
 		return;
-	restoreRecoveryIfNeeded();
+
+	bool restored = false;
+	obs_frontend_source_list scenes{};
+	obs_frontend_get_scenes(&scenes);
+	for (size_t i = 0; i < scenes.sources.num && !pendingRecoveryTransforms.isEmpty(); ++i) {
+		visit_scene_items(obs_scene_from_source(scenes.sources.array[i]), false,
+				  [&](obs_sceneitem_t *item) { restored |= restoreRecoveryItem(item); });
+	}
+	obs_frontend_source_list_free(&scenes);
+
+	if (restored)
+		saveRecoveryState();
 }
 
 void ZoominatorController::frontendEventCallback(enum obs_frontend_event event, void *data)
@@ -584,20 +561,11 @@ void ZoominatorController::frontendEventCallback(enum obs_frontend_event event, 
 	}
 }
 
-void ZoominatorController::markRecoveryActive()
+void ZoominatorController::clearZoomRecovery()
 {
-	if (recoveryActive)
+	if (recoveryTransforms.isEmpty())
 		return;
-	recoveryActive = true;
-	if (!shuttingDown)
-		saveRecoveryState();
-}
-
-void ZoominatorController::clearRecoveryActive()
-{
-	if (!recoveryActive)
-		return;
-	recoveryActive = false;
+	recoveryTransforms.clear();
 	if (!shuttingDown)
 		saveRecoveryState();
 }
@@ -641,18 +609,17 @@ void ZoominatorController::loadRecoveryState(obs_data_t *legacySettings)
 	OBSDataAutoRelease data =
 		path.isEmpty() ? nullptr : obs_data_create_from_json_file_safe(path.toUtf8().constData(), "bak");
 	obs_data_t *state = data ? data.Get() : legacySettings;
-	recoveryActive = state && obs_data_get_bool(state, "recovery_active");
 	loadRecoveryMap(state);
 
 	// Preserve active recovery from older versions before rewriting their settings file.
-	if (!data && recoveryActive)
+	if (!data && !pendingRecoveryTransforms.isEmpty())
 		saveRecoveryState();
 }
 
 void ZoominatorController::saveRecoveryState()
 {
 	OBSDataAutoRelease data = obs_data_create();
-	obs_data_set_bool(data, "recovery_active", recoveryActive);
+	obs_data_set_bool(data, "recovery_active", !pendingRecoveryTransforms.isEmpty() || !recoveryTransforms.isEmpty());
 	saveRecoveryMap(data);
 	write_plugin_settings(data, configPath("zoom-recovery.json"));
 }
@@ -1148,7 +1115,7 @@ void ZoominatorController::ensureTicking(bool on)
 void ZoominatorController::startZoomIn()
 {
 	finishFocusZoom();
-	markRecoveryActive();
+	requestRecoveryRestore();
 	lastTickMs = 0;
 	pendingFinish.store(false, std::memory_order_release);
 	animDir.store(+1, std::memory_order_relaxed);
@@ -2300,7 +2267,7 @@ void ZoominatorController::refreshFocusZones()
 	focusTimer.stop();
 	finishFocusZoom();
 #if defined(__linux__)
-	if (!shuttingDown && autoZoom && !focusZones.empty() && !includedSources.isEmpty())
+	if (!shuttingDown && autoZoom && !focusZones.empty())
 		focusTimer.start();
 #endif
 }
@@ -2335,28 +2302,26 @@ void ZoominatorController::finishFocusZoom()
 	if (!focusItem)
 		return;
 
-	set_focus_crop_and_scale(obs_scene_from_source(focusScene), focusItem, focusOriginal.crop, focusOriginal.scale);
+	set_focus_crop_and_scale(focusItemScene, focusItem, focusOriginal.crop, focusOriginal.scale);
 	focusItem = nullptr;
+	focusItemScene = nullptr;
 	focusScene = nullptr;
 	focusProgress = 0.0;
-	clearRecoveryActive();
+	clearZoomRecovery();
 }
 
 #if defined(__linux__)
 void ZoominatorController::tickFocusZone()
 {
 	// Manual gestures own the scene transforms until their animation is over.
-	if (tickingWanted.load(std::memory_order_acquire) || zoomAdjustButtonHeld ||
-	    (recoveryActive && !focusItem) || zoomFactor <= 1.0) {
+	if (tickingWanted.load(std::memory_order_acquire) || zoomAdjustButtonHeld) {
 		finishFocusZoom();
 		return;
 	}
 
 	OBSSourceAutoRelease currentScene = obs_frontend_get_current_scene();
 	obs_scene_t *scene = obs_scene_from_source(currentScene);
-	if (!scene || (focusItem && (focusScene.Get() != currentScene.Get() ||
-				     obs_sceneitem_get_scene(focusItem) != scene ||
-				     !obs_sceneitem_visible(focusItem)))) {
+	if (!scene || (focusItem && focusScene.Get() != currentScene.Get())) {
 		finishFocusZoom();
 		return;
 	}
@@ -2369,19 +2334,26 @@ void ZoominatorController::tickFocusZone()
 		int zone = -1;
 	} hover;
 
+	bool activeItemVisible = false;
+	bool recovered = false;
 	auto sample = [&](obs_sceneitem_t *item) {
+		if (focusItem) {
+			if (item != focusItem.Get() || obs_sceneitem_get_scene(item) != focusItemScene.Get())
+				return;
+			activeItemVisible = true;
+		}
 		obs_source_t *source = obs_sceneitem_get_source(item);
-		if (!source || !obs_sceneitem_visible(item))
+		if (!source)
 			return;
 		const QString name = QString::fromUtf8(obs_source_get_name(source));
-		if (!includedSources.contains(name))
-			return;
 
 		const QSize size((int)obs_source_get_width(source), (int)obs_source_get_height(source));
 		QPoint cursor;
 		if (size.isEmpty() || !pipewire_cursor_position(source, cursor.rx(), cursor.ry()))
 			return;
 
+		if (!focusItem)
+			recovered |= restoreRecoveryItem(item);
 		const OrigState original = focusItem ? focusOriginal : readSceneItemTransform(item);
 		const auto &crop = original.crop;
 		if (cursor.x() < crop.left || cursor.x() >= size.width() - crop.right ||
@@ -2392,7 +2364,9 @@ void ZoominatorController::tickFocusZone()
 		const size_t end = focusItem ? start + 1 : focusZones.size();
 		for (size_t i = start; i < end; ++i) {
 			const auto &zone = focusZones[i];
-			if (!zone.valid() || !zone.appliesTo(name))
+			// A capture-specific rectangle is itself an auto-zoom target.
+			if (!zone.valid() || !zone.appliesTo(name) ||
+			    (zone.capture.isEmpty() && !includedSources.contains(name)))
 				continue;
 			const QRectF rect = zone.rect(size);
 			if (cursor.x() >= rect.left() && cursor.x() < rect.right() &&
@@ -2403,17 +2377,12 @@ void ZoominatorController::tickFocusZone()
 		}
 	};
 
-	if (focusItem) {
-		sample(focusItem);
-	} else {
-		// Enumeration is bottom to top. The topmost eligible capture wins.
-		obs_scene_enum_items(
-			scene,
-			[](obs_scene_t *, obs_sceneitem_t *item, void *data) {
-				(*static_cast<decltype(sample) *>(data))(item);
-				return true;
-			},
-			&sample);
+	visit_scene_items(scene, true, sample);
+	if (recovered)
+		saveRecoveryState();
+	if (focusItem && !activeItemVisible) {
+		finishFocusZoom();
+		return;
 	}
 
 	const bool inside = hover.zone >= 0;
@@ -2434,6 +2403,7 @@ void ZoominatorController::tickFocusZone()
 
 		focusItem = hover.item;
 		focusScene = currentScene.Get();
+		focusItemScene = obs_sceneitem_get_scene(focusItem);
 		focusOriginal = hover.original;
 		focusLastCrop = focusOriginal.crop;
 		focusCaptureSize = hover.size;
@@ -2442,9 +2412,10 @@ void ZoominatorController::tickFocusZone()
 		focusLastCursor = hover.cursor;
 		focusIdleMs = 0;
 		const QString key = sceneItemKey(focusItem);
-		if (!key.isEmpty())
+		if (!key.isEmpty()) {
 			recoveryTransforms.insert(key, focusOriginal);
-		markRecoveryActive();
+			saveRecoveryState();
+		}
 		focusFrame.start();
 		return;
 	}
@@ -2473,21 +2444,24 @@ void ZoominatorController::tickFocusZone()
 		focusLastCursor = hover.cursor;
 	}
 
+	// Returning the manual wheel zoom to 1× still leaves hover-to-zoom enabled.
+	const double hoverZoomFactor = zoomFactor > 1.0 ? zoomFactor : 2.0;
+
 	if (inside && zoomAnchor == ZoomAnchorMode::CursorFollow && followMouseRuntimeEnabled &&
 	    (mouseIdleTimeoutMs == 0 || focusIdleMs < mouseIdleTimeoutMs)) {
 		QPointF goal = hover.cursor;
 		if (followEdgeZonePct > 0) {
 			const double zoneRatio = followEdgeZonePct / 100.0;
 			goal.setX(zoominator::edge_zone_center(focusCenter.x(), goal.x(),
-							       (w - base.left - base.right) / zoomFactor, zoneRatio));
+							       (w - base.left - base.right) / hoverZoomFactor, zoneRatio));
 			goal.setY(zoominator::edge_zone_center(focusCenter.y(), goal.y(),
-							       (h - base.top - base.bottom) / zoomFactor, zoneRatio));
+							       (h - base.top - base.bottom) / hoverZoomFactor, zoneRatio));
 		}
 		const double speed = 2.0 + 1.35 * clampd(followSpeed, 0.25, 30.0);
 		focusCenter += (goal - focusCenter) * (1.0 - std::exp(-speed * elapsed / 1000.0));
 	}
 
-	const double zoom = 1.0 + (zoomFactor - 1.0) * smoothstep(focusProgress);
+	const double zoom = 1.0 + (hoverZoomFactor - 1.0) * smoothstep(focusProgress);
 	zoominator::ItemCrop crop;
 	if (!zoominator::box_zoom_crop(w, h, {base.left, base.top, base.right, base.bottom}, zoom,
 				      focusCenter.x(), focusCenter.y(), crop))
@@ -2501,7 +2475,7 @@ void ZoominatorController::tickFocusZone()
 	scale.x *= (float)(w - base.left - base.right) / (float)(w - crop.l - crop.r);
 	scale.y *= (float)(h - base.top - base.bottom) / (float)(h - crop.t - crop.b);
 	focusLastCrop = {crop.l, crop.t, crop.r, crop.b};
-	set_focus_crop_and_scale(scene, focusItem, focusLastCrop, scale);
+	set_focus_crop_and_scale(focusItemScene, focusItem, focusLastCrop, scale);
 }
 #endif
 
@@ -2998,7 +2972,7 @@ void ZoominatorController::captureOriginalSceneItems(const std::vector<obs_scene
 	for (auto *item : items)
 		captureOriginal(item);
 
-	if (recoveryActive && !sceneItems.empty())
+	if (!recoveryTransforms.isEmpty())
 		saveRecoveryState();
 
 	if (debug) {
@@ -3819,10 +3793,8 @@ void ZoominatorController::videoTick(double seconds)
 
 void ZoominatorController::finishZoomOnMainThread()
 {
-	restoringRecovery = true;
 	restoreOriginalSceneItemsFromState();
-	restoringRecovery = false;
-	clearRecoveryActive();
+	clearZoomRecovery();
 	tickingWanted.store(false, std::memory_order_release);
 	ensureTicking(false);
 	resetState();

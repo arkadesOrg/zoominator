@@ -64,7 +64,6 @@ public:
 	void initialize();
 	void shutdown();
 	void showDialog();
-	void toggleZoom();
 	bool saveSettings();
 	void loadSettings();
 	void notifySettingsChanged();
@@ -150,6 +149,7 @@ private:
 	void uninstallHooks();
 	bool needsKeyboardHook() const;
 	bool needsMouseHook() const;
+	void toggleZoom();
 	void onTriggerDown();
 	void onTriggerUp();
 	void beginWheelZoomGesture();
@@ -310,6 +310,7 @@ private:
 	qint64 focusIdleMs = 0;
 	OBSSceneItem focusItem;
 	OBSSource focusScene;
+	OBSScene focusItemScene;
 	OrigState focusOriginal;
 	obs_sceneitem_crop focusLastCrop{};
 	QSize focusCaptureSize;
@@ -323,18 +324,16 @@ private:
 	void loadRecoveryState(obs_data_t *legacySettings);
 	void saveRecoveryState();
 	void scheduleSettingsSave(int delayMs = 250);
-	void restoreRecoveryIfNeeded();
-	void markRecoveryActive();
-	void clearRecoveryActive();
+	bool restoreRecoveryItem(obs_sceneitem_t *item);
+	void clearZoomRecovery();
 	void requestRecoveryRestore();
 	static void frontendEventCallback(enum obs_frontend_event event, void *data);
 
 	std::vector<SceneItemState> sceneItems;
 	QHash<QString, OrigState> recoveryTransforms;
+	QHash<QString, OrigState> pendingRecoveryTransforms;
 	bool pendingSettingsSave = false;
 	bool shuttingDown = false;
-	bool recoveryActive = false;
-	bool restoringRecovery = false;
 	bool sceneContentBoundsValid = false;
 	vec2 sceneContentMin{};
 	vec2 sceneContentMax{};
