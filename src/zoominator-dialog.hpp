@@ -3,6 +3,7 @@
 #include <obs-frontend-api.h>
 
 #include <QDialog>
+#include <QSet>
 
 class FocusZonesWidget;
 class QCheckBox;
@@ -24,9 +25,10 @@ class ZoominatorDialog final : public QDialog {
 public:
 	explicit ZoominatorDialog(QWidget *parent = nullptr);
 	~ZoominatorDialog() override;
+	void prepareForShutdown();
 
 protected:
-	void closeEvent(QCloseEvent *event) override;
+	void done(int result) override;
 	void changeEvent(QEvent *event) override;
 
 private slots:
@@ -42,6 +44,7 @@ private:
 	void buildUi();
 	void applyPanelStyle();
 	void loadFromController();
+	bool applySettings(bool updateRuntime);
 	void populateSources();
 	void updateMarkerColorButton(const QColor &color);
 
@@ -51,6 +54,7 @@ private:
 
 	/* True while the callbacks above are registered with `this`. */
 	bool obsCallbacksAttached = false;
+	bool closingForShutdown = false;
 
 	/* Dock-style panel: header strip (tabs), content (pages), footer strip (status + buttons). */
 	QFrame *panelHeader = nullptr;
@@ -104,6 +108,7 @@ private:
 	QCheckBox *chkDebug = nullptr;
 
 	QListWidget *lstSources = nullptr;
+	QSet<QString> includedSourcesDraft;
 #if defined(__linux__)
 	FocusZonesWidget *focusZonesWidget = nullptr;
 #endif

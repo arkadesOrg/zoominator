@@ -20,7 +20,9 @@
 #include <cmath>
 #include <algorithm>
 #include <functional>
+#include <limits>
 
+#include <QFile>
 #include <QFileInfo>
 
 #ifdef _WIN32
@@ -297,9 +299,9 @@ ZoominatorController::~ZoominatorController()
 	markerSource = nullptr;
 }
 
-QString ZoominatorController::configPath() const
+QString ZoominatorController::configPath(const char *file) const
 {
-	char *path = obs_module_config_path("zoominator.json");
+	char *path = obs_module_config_path(file);
 	if (!path)
 		return {};
 	QString p = QString::fromUtf8(path);
@@ -588,7 +590,7 @@ void ZoominatorController::markRecoveryActive()
 		return;
 	recoveryActive = true;
 	if (!shuttingDown)
-		saveSettings();
+		saveRecoveryState();
 }
 
 void ZoominatorController::clearRecoveryActive()
@@ -597,7 +599,7 @@ void ZoominatorController::clearRecoveryActive()
 		return;
 	recoveryActive = false;
 	if (!shuttingDown)
-		saveSettings();
+		saveRecoveryState();
 }
 
 static void ensure_parent_dir_exists(const QString &filePath)
@@ -610,6 +612,49 @@ static void ensure_parent_dir_exists(const QString &filePath)
 		return;
 	QByteArray dirUtf8 = dir.toUtf8();
 	os_mkdirs(dirUtf8.constData());
+}
+
+static bool write_plugin_settings(obs_data_t *data, const QString &path)
+{
+	if (!path.isEmpty()) {
+		ensure_parent_dir_exists(path);
+		const QByteArray json = obs_data_get_json(data);
+		// Avoid replacing the previous backup when the user applies unchanged settings.
+		QFile current(path);
+		if (!json.isEmpty() && current.open(QIODevice::ReadOnly)) {
+			const bool unchanged = current.readAll() == json;
+			current.close();
+			if (unchanged)
+				return true;
+		}
+		if (!json.isEmpty() && os_quick_write_utf8_file_safe(path.toUtf8().constData(), json.constData(),
+								    (size_t)json.size(), false, "tmp", "bak"))
+			return true;
+	}
+	blog(LOG_WARNING, "[Zoominator] Could not save settings to '%s'.", path.toUtf8().constData());
+	return false;
+}
+
+void ZoominatorController::loadRecoveryState(obs_data_t *legacySettings)
+{
+	const QString path = configPath("zoom-recovery.json");
+	OBSDataAutoRelease data =
+		path.isEmpty() ? nullptr : obs_data_create_from_json_file_safe(path.toUtf8().constData(), "bak");
+	obs_data_t *state = data ? data.Get() : legacySettings;
+	recoveryActive = state && obs_data_get_bool(state, "recovery_active");
+	loadRecoveryMap(state);
+
+	// Preserve active recovery from older versions before rewriting their settings file.
+	if (!data && recoveryActive)
+		saveRecoveryState();
+}
+
+void ZoominatorController::saveRecoveryState()
+{
+	OBSDataAutoRelease data = obs_data_create();
+	obs_data_set_bool(data, "recovery_active", recoveryActive);
+	saveRecoveryMap(data);
+	write_plugin_settings(data, configPath("zoom-recovery.json"));
 }
 
 void ZoominatorController::initialize()
@@ -642,6 +687,8 @@ void ZoominatorController::initialize()
 
 void ZoominatorController::shutdown()
 {
+	if (dialog)
+		dialog->prepareForShutdown();
 	focusTimer.stop();
 	finishFocusZoom();
 	shuttingDown = true;
@@ -722,6 +769,8 @@ void ZoominatorController::loadSettings()
 	zoomWithinItemBounds = false;
 	autoZoom = false;
 	focusZones.clear();
+	focusEditorRow = 0;
+	focusPreviewCapture.clear();
 	showCursorMarker = false;
 	showMarkerWhenNotZoomed = false;
 	markerOnlyOnClick = true;
@@ -736,6 +785,7 @@ void ZoominatorController::loadSettings()
 
 	QByteArray pUtf8 = p.toUtf8();
 	obs_data_t *data = obs_data_create_from_json_file_safe(pUtf8.constData(), "bak");
+	loadRecoveryState(data);
 	if (!data)
 		return;
 
@@ -918,6 +968,9 @@ void ZoominatorController::loadSettings()
 	if (obs_data_has_user_value(data, "zoom_within_item_bounds"))
 		zoomWithinItemBounds = obs_data_get_bool(data, "zoom_within_item_bounds");
 	autoZoom = obs_data_get_bool(data, "focus_auto_zoom");
+	const long long editorRow = obs_data_get_int(data, "focus_editor_row");
+	focusEditorRow = (int)std::clamp(editorRow, 0LL, (long long)std::numeric_limits<int>::max());
+	focusPreviewCapture = getStr("focus_preview_capture");
 	auto readFocusAxis = [](obs_data_t *entry, const char *start, const char *end, const char *size) {
 		return zoominator::FocusAxis{clampd(obs_data_get_double(entry, start), 0.0, 100.0),
 					   clampd(obs_data_get_double(entry, end), 0.0, 100.0),
@@ -970,9 +1023,6 @@ void ZoominatorController::loadSettings()
 		obs_data_array_release(incArr);
 	}
 
-	recoveryActive = obs_data_get_bool(data, "recovery_active");
-	loadRecoveryMap(data);
-
 	obs_data_release(data);
 
 	logi(debug, "[Zoominator] Loaded settings from: %s", pUtf8.constData());
@@ -986,13 +1036,9 @@ void ZoominatorController::notifySettingsChanged()
 	emit settingsChanged();
 }
 
-void ZoominatorController::saveSettings()
+bool ZoominatorController::saveSettings()
 {
 	const QString p = configPath();
-	if (p.isEmpty())
-		return;
-
-	ensure_parent_dir_exists(p);
 
 	obs_data_t *data = obs_data_create();
 	obs_data_set_string(data, "screen_key", screenKey.toUtf8().constData());
@@ -1034,6 +1080,8 @@ void ZoominatorController::saveSettings()
 	obs_data_set_bool(data, "portrait_cover", portraitCover);
 	obs_data_set_bool(data, "zoom_within_item_bounds", zoomWithinItemBounds);
 	obs_data_set_bool(data, "focus_auto_zoom", autoZoom);
+	obs_data_set_int(data, "focus_editor_row", focusEditorRow);
+	obs_data_set_string(data, "focus_preview_capture", focusPreviewCapture.toUtf8().constData());
 	obs_data_array_t *zones = obs_data_array_create();
 	for (const auto &zone : focusZones) {
 		obs_data_t *entry = obs_data_create();
@@ -1056,11 +1104,10 @@ void ZoominatorController::saveSettings()
 	obs_data_set_int(data, "marker_size", markerSize);
 	obs_data_set_int(data, "marker_thickness", markerThickness);
 	obs_data_set_bool(data, "debug", debug);
-	obs_data_set_bool(data, "recovery_active", recoveryActive);
-	saveRecoveryMap(data);
-
 	obs_data_array_t *incArr = obs_data_array_create();
-	for (const QString &incName : includedSources) {
+	QStringList sourceNames = includedSources.values();
+	sourceNames.sort();
+	for (const QString &incName : sourceNames) {
 		obs_data_t *incItem = obs_data_create();
 		obs_data_set_string(incItem, "name", incName.toUtf8().constData());
 		obs_data_array_push_back(incArr, incItem);
@@ -1069,14 +1116,15 @@ void ZoominatorController::saveSettings()
 	obs_data_set_array(data, "included_sources", incArr);
 	obs_data_array_release(incArr);
 
-	QByteArray pUtf8 = p.toUtf8();
-	obs_data_save_json_safe(data, pUtf8.constData(), "tmp", "bak");
+	const bool saved = write_plugin_settings(data, p);
 	obs_data_release(data);
 
-	logi(debug, "[Zoominator] Saved settings to: %s", pUtf8.constData());
+	if (saved)
+		logi(debug, "[Zoominator] Saved settings to: %s", p.toUtf8().constData());
 
 	rebuildTriggersFromSettings();
 	emit settingsChanged();
+	return saved;
 }
 
 void ZoominatorController::rebuildRuntimeHooks()
@@ -2951,7 +2999,7 @@ void ZoominatorController::captureOriginalSceneItems(const std::vector<obs_scene
 		captureOriginal(item);
 
 	if (recoveryActive && !sceneItems.empty())
-		saveSettings();
+		saveRecoveryState();
 
 	if (debug) {
 		for (const auto &state : sceneItems) {
@@ -3632,10 +3680,8 @@ void ZoominatorController::onTick()
 			return;
 		}
 
-		/* Runs before zoomActive is published, so the graphics thread cannot be
-		 * reading sceneItems while this mutates it. captureOriginalSceneItems
-		 * may also saveSettings(), which does file IO - another reason it has
-		 * to stay off the render path. */
+		/* Capture the original transforms and record recovery before publishing
+		 * zoomActive to the graphics thread. */
 		captureOriginalSceneItems(items);
 		if (sceneItems.empty())
 			return;

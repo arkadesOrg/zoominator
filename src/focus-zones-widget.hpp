@@ -20,10 +20,13 @@ public:
 	explicit FocusZonesWidget(QWidget *parent = nullptr);
 
 	void setCaptures(const QStringList &names);
-	void load(bool enabled, const std::vector<zoominator::FocusZone> &zones);
+	void load(bool enabled, const std::vector<zoominator::FocusZone> &zones, int row, const QString &capture);
+	int selectedRow() const;
+	QString previewSource() const;
 	bool autoZoomEnabled() const;
 	const std::vector<zoominator::FocusZone> &zones() const { return focusZones; }
 	void stopPreview();
+	void commitEdits();
 
 private:
 	struct AxisControls {
@@ -34,7 +37,7 @@ private:
 
 	void refreshList(int row);
 	void loadRow(int row);
-	void editRow();
+	zoominator::FocusZone *editedZone();
 	void refreshPreview();
 
 	QCheckBox *enabled = nullptr;
@@ -49,5 +52,6 @@ private:
 	AxisControls horizontal{};
 	AxisControls vertical{};
 	bool loading = false;
+	QStringList knownCaptures;
 	std::vector<zoominator::FocusZone> focusZones;
 };

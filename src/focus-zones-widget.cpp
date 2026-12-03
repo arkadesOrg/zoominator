@@ -19,6 +19,7 @@
 #include <QSpinBox>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 
 #include <cstring>
 #include <functional>
@@ -40,6 +41,15 @@ void select_capture(QComboBox *box, const QString &name)
 	}
 	box->setCurrentIndex(std::max(0, index));
 }
+
+// Scroll the settings page without changing whichever field the pointer crosses.
+template<typename Widget> class FocusEditor final : public Widget {
+public:
+	using Widget::Widget;
+
+protected:
+	void wheelEvent(QWheelEvent *event) override { event->ignore(); }
+};
 
 } // namespace
 
@@ -385,14 +395,16 @@ FocusZonesWidget::FocusZonesWidget(QWidget *parent) : QWidget(parent)
 	editor = new QWidget(this);
 	auto *fields = new QGridLayout(editor);
 	fields->setContentsMargins(0, 0, 0, 0);
-	zoneCapture = new QComboBox(editor);
+	zoneCapture = new FocusEditor<QComboBox>(editor);
 	auto *assignment = new QLabel(focus_text("Dialog.Focus.Assignment"), editor);
 	assignment->setBuddy(zoneCapture);
 	fields->addWidget(assignment, 0, 0);
 	fields->addWidget(zoneCapture, 0, 1, 1, 2);
 
-	auto makeAxis = [&](int row, const char *dimension, const char *first, const char *second) {
-		auto *pixels = new QSpinBox(editor);
+	auto makeAxis = [&](int row, const char *dimension, const char *first, const char *second,
+			    zoominator::FocusAxis zoominator::FocusZone::*axis) {
+		auto *pixels = new FocusEditor<QSpinBox>(editor);
+		pixels->setKeyboardTracking(false);
 		pixels->setRange(0, 32768);
 		pixels->setSuffix(focus_text("Unit.Pixels"));
 		pixels->setSpecialValueText(focus_text("Dialog.Focus.PercentMode"));
@@ -402,25 +414,38 @@ FocusZonesWidget::FocusZonesWidget(QWidget *parent) : QWidget(parent)
 		fields->addWidget(sizeLabel, row, 0);
 		fields->addWidget(pixels, row, 1, 1, 2);
 
-		auto makeEdge = [&](int column, const char *label) {
-			auto *spin = new QDoubleSpinBox(editor);
-			spin->setDecimals(1);
+		auto makeEdge = [&](int column, const char *label, double zoominator::FocusAxis::*edge) {
+			auto *spin = new FocusEditor<QDoubleSpinBox>(editor);
+			spin->setKeyboardTracking(false);
+			spin->setDecimals(2);
 			spin->setRange(0.0, 100.0);
 			spin->setSuffix(focus_text("Unit.Percent"));
 			auto *edgeLabel = new QLabel(focus_text(label), editor);
 			edgeLabel->setBuddy(spin);
 			fields->addWidget(edgeLabel, row + 1, column);
 			fields->addWidget(spin, row + 2, column);
-			connect(spin, &QDoubleSpinBox::valueChanged, this, [this]() { editRow(); });
+			connect(spin, &QDoubleSpinBox::valueChanged, this, [this, axis, edge](double value) {
+				if (auto *zone = editedZone()) {
+					(zone->*axis).*edge = value;
+					refreshPreview();
+				}
+			});
 			return spin;
 		};
-		auto *start = makeEdge(1, first);
-		auto *end = makeEdge(2, second);
-		connect(pixels, &QSpinBox::valueChanged, this, [this]() { editRow(); });
+		auto *start = makeEdge(1, first, &zoominator::FocusAxis::start);
+		auto *end = makeEdge(2, second, &zoominator::FocusAxis::end);
+		connect(pixels, &QSpinBox::valueChanged, this, [this, axis](int value) {
+			if (auto *zone = editedZone()) {
+				(zone->*axis).pixels = value;
+				refreshPreview();
+			}
+		});
 		return AxisControls{start, end, pixels};
 	};
-	horizontal = makeAxis(1, "Dialog.Focus.Width", "Dialog.Focus.Left", "Dialog.Focus.Right");
-	vertical = makeAxis(4, "Dialog.Focus.Height", "Dialog.Focus.Top", "Dialog.Focus.Bottom");
+	horizontal = makeAxis(1, "Dialog.Focus.Width", "Dialog.Focus.Left", "Dialog.Focus.Right",
+			      &zoominator::FocusZone::horizontal);
+	vertical = makeAxis(4, "Dialog.Focus.Height", "Dialog.Focus.Top", "Dialog.Focus.Bottom",
+			    &zoominator::FocusZone::vertical);
 	side->addWidget(editor);
 
 	auto *weights = new QLabel(focus_text("Dialog.Focus.WeightsHelp"), this);
@@ -431,7 +456,12 @@ FocusZonesWidget::FocusZonesWidget(QWidget *parent) : QWidget(parent)
 
 	connect(list, &QListWidget::currentRowChanged, this, [this](int row) { loadRow(row); });
 	connect(previewCapture, &QComboBox::currentIndexChanged, this, [this]() { refreshPreview(); });
-	connect(zoneCapture, &QComboBox::currentIndexChanged, this, [this]() { editRow(); });
+	connect(zoneCapture, &QComboBox::currentIndexChanged, this, [this]() {
+		if (auto *zone = editedZone()) {
+			zone->capture = zoneCapture->currentData().toString();
+			refreshPreview();
+		}
+	});
 	connect(add, &QPushButton::clicked, this, [this]() {
 		focusZones.emplace_back();
 		refreshList((int)focusZones.size() - 1);
@@ -467,7 +497,13 @@ FocusZonesWidget::FocusZonesWidget(QWidget *parent) : QWidget(parent)
 
 void FocusZonesWidget::setCaptures(const QStringList &names)
 {
+	if (previewCapture->count() > 0 && names == knownCaptures) {
+		refreshPreview();
+		return;
+	}
+	knownCaptures = names;
 	const QString current = previewCapture->currentData().toString();
+	const int row = list->currentRow();
 	const QSignalBlocker blockPreview(previewCapture);
 	const QSignalBlocker blockAssignment(zoneCapture);
 	previewCapture->clear();
@@ -479,18 +515,33 @@ void FocusZonesWidget::setCaptures(const QStringList &names)
 		zoneCapture->addItem(name, name);
 	}
 	select_capture(previewCapture, current.isEmpty() ? names.value(0) : current);
-	loadRow(list->currentRow());
+	if (row >= 0)
+		select_capture(zoneCapture, focusZones[(size_t)row].capture);
+	refreshPreview();
 }
 
-void FocusZonesWidget::load(bool on, const std::vector<zoominator::FocusZone> &zones)
+void FocusZonesWidget::load(bool on, const std::vector<zoominator::FocusZone> &zones, int row,
+			    const QString &capture)
 {
 	enabled->setChecked(on);
 	focusZones = zones;
-	if (!zones.empty() && !zones.front().capture.isEmpty()) {
+	const int selected = zones.empty() ? -1 : std::clamp(row, 0, (int)zones.size() - 1);
+	const QString previewName = capture.isEmpty() && selected >= 0 ? zones[(size_t)selected].capture : capture;
+	if (!previewName.isEmpty()) {
 		const QSignalBlocker blockPreview(previewCapture);
-		select_capture(previewCapture, zones.front().capture);
+		select_capture(previewCapture, previewName);
 	}
-	refreshList(zones.empty() ? -1 : 0);
+	refreshList(selected);
+}
+
+int FocusZonesWidget::selectedRow() const
+{
+	return list->currentRow();
+}
+
+QString FocusZonesWidget::previewSource() const
+{
+	return previewCapture->currentData().toString();
 }
 
 bool FocusZonesWidget::autoZoomEnabled() const
@@ -536,18 +587,21 @@ void FocusZonesWidget::loadRow(int row)
 	refreshPreview();
 }
 
-void FocusZonesWidget::editRow()
+void FocusZonesWidget::commitEdits()
+{
+	if (list->currentRow() < 0)
+		return;
+	for (const AxisControls &axis : {horizontal, vertical}) {
+		axis.start->interpretText();
+		axis.end->interpretText();
+		axis.pixels->interpretText();
+	}
+}
+
+zoominator::FocusZone *FocusZonesWidget::editedZone()
 {
 	const int row = list->currentRow();
-	if (loading || row < 0)
-		return;
-
-	auto readAxis = [](const AxisControls &controls) {
-		return zoominator::FocusAxis{controls.start->value(), controls.end->value(), controls.pixels->value()};
-	};
-	auto &zone = focusZones[(size_t)row];
-	zone = {zoneCapture->currentData().toString(), readAxis(horizontal), readAxis(vertical)};
-	refreshPreview();
+	return !loading && row >= 0 ? &focusZones[(size_t)row] : nullptr;
 }
 
 void FocusZonesWidget::refreshPreview()

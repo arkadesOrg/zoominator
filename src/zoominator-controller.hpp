@@ -65,7 +65,7 @@ public:
 	void shutdown();
 	void showDialog();
 	void toggleZoom();
-	void saveSettings();
+	bool saveSettings();
 	void loadSettings();
 	void notifySettingsChanged();
 	void rebuildRuntimeHooks();
@@ -120,6 +120,8 @@ public:
 	QSet<QString> includedSources;
 	bool autoZoom = false;
 	std::vector<zoominator::FocusZone> focusZones;
+	int focusEditorRow = 0;
+	QString focusPreviewCapture;
 
 signals:
 	void settingsChanged();
@@ -133,7 +135,7 @@ private:
 	ZoominatorController(const ZoominatorController &) = delete;
 	ZoominatorController &operator=(const ZoominatorController &) = delete;
 
-	QString configPath() const;
+	QString configPath(const char *file = "zoominator.json") const;
 
 	void ensureTicking(bool on);
 	void finishFocusZoom();
@@ -318,6 +320,8 @@ private:
 	void applySceneItemTransform(obs_sceneitem_t *item, const OrigState &state);
 	void loadRecoveryMap(obs_data_t *data);
 	void saveRecoveryMap(obs_data_t *data);
+	void loadRecoveryState(obs_data_t *legacySettings);
+	void saveRecoveryState();
 	void scheduleSettingsSave(int delayMs = 250);
 	void restoreRecoveryIfNeeded();
 	void markRecoveryActive();
