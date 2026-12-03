@@ -5144,7 +5144,8 @@ void ZoominatorController::processPointinatorFrame(const PointinatorFrame &frame
 	const QString trigger = mouseButton == "x1" ? QStringLiteral("back")
 				: mouseButton == "x2" ? QStringLiteral("forward")
 						     : mouseButton;
-	if (hotkeyMode == "hold" && pointinatorInputActive() && button.name == trigger &&
+	// Keep the focus crop in place for clicks during an active focus zoom.
+	if (!focusItem && hotkeyMode == "hold" && pointinatorInputActive() && button.name == trigger &&
 	    pointinatorHeldButton.isEmpty()) {
 		pointinatorHeldButton = button.name;
 		logi(debug, "[Zoominator] Pointinator: hold started.");
