@@ -22,6 +22,21 @@ inline double edge_zone_center(double center, double cursor, double viewSize, do
 	return std::clamp(center, cursor - inner, cursor + inner);
 }
 
+inline double clamp_crop_center(double center, double start, double size, double viewSize)
+{
+	const double half = std::min(size, viewSize) * 0.5;
+	return std::clamp(center, start + half, start + size - half);
+}
+
+// Follow pointer motion while keeping some of the original framing.
+// Near a crop edge, move only as far as needed to keep the pointer visible.
+inline double relaxed_crop_center(double anchor, double pointer, double start, double size, double viewSize)
+{
+	const double center = anchor + 0.65 * (pointer - anchor);
+	const double inside = 0.42 * viewSize;
+	return clamp_crop_center(std::clamp(center, pointer - inside, pointer + inside), start, size, viewSize);
+}
+
 /* The view centre after a zoom change that keeps the cursor on the same spot
  * of the view, i.e. zooms about the cursor instead of about the view centre. */
 inline double edge_zone_rezoom(double center, double cursor, double zoomFrom, double zoomTo)

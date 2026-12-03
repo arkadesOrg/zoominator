@@ -49,6 +49,30 @@ private:
 	double velocity = 0.0;
 };
 
+// Keep magnification steady across the short lifts between pen strokes.
+class PenZoomEnvelope {
+public:
+	double advance(double target, double seconds)
+	{
+		if (target > 0.0) {
+			releaseDelay = 0.12;
+		} else {
+			const double held = std::min(releaseDelay, seconds);
+			releaseDelay -= held;
+			seconds -= held;
+		}
+		const double timeConstant = target > value ? 0.16 : 0.28;
+		value += (target - value) * -std::expm1(-seconds / timeConstant);
+		if (std::abs(value - target) < 0.0001)
+			value = target;
+		return value;
+	}
+
+private:
+	double value = 0.0;
+	double releaseDelay = 0.0;
+};
+
 inline double cursor_follow_step(double dx, double dy, double viewWidth, double viewHeight, double speed,
 				 double seconds)
 {

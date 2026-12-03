@@ -685,6 +685,9 @@ void ZoominatorController::shutdown()
 	uninstallHooks();
 	ensureTicking(false);
 	clearMarkerFlash();
+#if defined(__linux__)
+	clearPenHalo();
+#endif
 
 	obs_source_t *staleRef = nullptr;
 	{
@@ -1145,13 +1148,6 @@ void ZoominatorController::ensureTicking(bool on)
 	}
 }
 
-double ZoominatorController::boostedZoomFactor(double baseZoom) const
-{
-	if (baseZoom <= 1.0)
-		return baseZoom;
-	return baseZoom + (baseZoom - 1.0) * penZoomBoost.load(std::memory_order_relaxed);
-}
-
 double ZoominatorController::penAnimationRate() const
 {
 	return penAffectsAnimationDuration.load(std::memory_order_relaxed)
@@ -1208,6 +1204,7 @@ void ZoominatorController::resetState(bool keepMarkerFlash)
 	tickingWanted.store(false, std::memory_order_release);
 	pendingFinish.store(false, std::memory_order_release);
 	zoomAnimation = {};
+	manualPenBoost = {};
 	renderedZoomFactor = 1.0;
 	animDir.store(0, std::memory_order_relaxed);
 	followHasPos = false;
@@ -2404,6 +2401,7 @@ void ZoominatorController::finishFocusZoom()
 	focusItemScene = nullptr;
 	focusScene = nullptr;
 	focusAnimation = {};
+	focusPenBoost = {};
 	clearZoomRecovery();
 }
 
@@ -2542,7 +2540,8 @@ void ZoominatorController::tickFocusZone()
 	if (inside) {
 		focusIdleMs = hover.cursor == focusLastCursor ? focusIdleMs + elapsed : 0;
 		focusLastCursor = hover.cursor;
-		const double target = boostedZoomFactor(hoverZoomFactor);
+		const double boost = focusPenBoost.advance(penZoomBoost.load(std::memory_order_relaxed), seconds);
+		const double target = hoverZoomFactor + (hoverZoomFactor - 1.0) * boost;
 		const double response = 1.0 - std::exp(-kWheelZoomSmoothingRate * penSmoothingRate() * elapsed / 1000.0);
 		focusRenderedZoomFactor += (target - focusRenderedZoomFactor) * response;
 		if (std::fabs(target - focusRenderedZoomFactor) < 0.0001)
@@ -2552,13 +2551,25 @@ void ZoominatorController::tickFocusZone()
 	const double zoom = 1.0 + (focusRenderedZoomFactor - 1.0) * focusAnimation.value();
 	if (inside && zoomAnchor == ZoomAnchorMode::CursorFollow && followMouseRuntimeEnabled &&
 	    (mouseIdleTimeoutMs == 0 || focusIdleMs < mouseIdleTimeoutMs)) {
-		QPointF goal = hover.cursor;
-		const double viewWidth = (w - base.left - base.right) / focusRenderedZoomFactor;
-		const double viewHeight = (h - base.top - base.bottom) / focusRenderedZoomFactor;
+		const double captureWidth = w - base.left - base.right;
+		const double captureHeight = h - base.top - base.bottom;
+		const double viewWidth = captureWidth / zoom;
+		const double viewHeight = captureHeight / zoom;
+		focusCenter.setX(zoominator::clamp_crop_center(focusCenter.x(), base.left, captureWidth, viewWidth));
+		focusCenter.setY(zoominator::clamp_crop_center(focusCenter.y(), base.top, captureHeight, viewHeight));
+		QPointF goal;
 		if (followEdgeZonePct > 0) {
 			const double zoneRatio = followEdgeZonePct / 100.0;
-			goal.setX(zoominator::edge_zone_center(focusCenter.x(), goal.x(), viewWidth, zoneRatio));
-			goal.setY(zoominator::edge_zone_center(focusCenter.y(), goal.y(), viewHeight, zoneRatio));
+			goal.setX(zoominator::edge_zone_center(focusCenter.x(), hover.cursor.x(), viewWidth, zoneRatio));
+			goal.setY(zoominator::edge_zone_center(focusCenter.y(), hover.cursor.y(), viewHeight, zoneRatio));
+			goal.setX(zoominator::clamp_crop_center(goal.x(), base.left, captureWidth, viewWidth));
+			goal.setY(zoominator::clamp_crop_center(goal.y(), base.top, captureHeight, viewHeight));
+		} else {
+			const auto anchor = focusZones[(size_t)focusActiveZone].rect(focusCaptureSize).center();
+			goal.setX(zoominator::relaxed_crop_center(anchor.x(), hover.cursor.x(), base.left, captureWidth,
+									viewWidth));
+			goal.setY(zoominator::relaxed_crop_center(anchor.y(), hover.cursor.y(), base.top, captureHeight,
+									viewHeight));
 		}
 		const auto delta = goal - focusCenter;
 		const double speed = 1.0 + 0.65 * clampd(followSpeed, 0.25, 30.0);
@@ -2688,22 +2699,20 @@ static void cleanup_legacy_marker_items_all_scenes(obs_source_t *currentMarkerSo
 	obs_frontend_source_list_free(&scenes);
 }
 
-static void normalize_marker_scene_item(obs_sceneitem_t *item)
+static void normalize_marker_scene_item(obs_sceneitem_t *item, float sizeScale)
 {
 	if (!item)
 		return;
 
-	// The marker is a small source-local shader quad. Keep the scene item at
-	// native size; otherwise OBS may reuse an old stretched/bounded transform and
-	// the ring appears across the whole canvas instead of around the cursor.
+	// Normalize the old bounds, crop and rotation before applying the halo's size.
 	obs_sceneitem_set_alignment(item, OBS_ALIGN_CENTER);
 	obs_sceneitem_set_bounds_type(item, OBS_BOUNDS_NONE);
 	obs_sceneitem_set_bounds_alignment(item, OBS_ALIGN_CENTER);
 	obs_sceneitem_set_rot(item, 0.0f);
 
 	vec2 scale{};
-	scale.x = 1.0f;
-	scale.y = 1.0f;
+	scale.x = sizeScale;
+	scale.y = sizeScale;
 	obs_sceneitem_set_scale(item, &scale);
 
 	obs_sceneitem_crop crop{};
@@ -2845,17 +2854,7 @@ obs_sceneitem_t *ZoominatorController::ensureMarkerItem(obs_scene_t *scene)
 
 	Finder finder{markerSource, nullptr};
 	obs_scene_enum_items(scene, Finder::enum_cb, &finder);
-	if (finder.found) {
-		normalize_marker_scene_item(finder.found);
-		return finder.found;
-	}
-
-	obs_sceneitem_t *item = obs_scene_add(scene, markerSource);
-	if (!item)
-		return nullptr;
-
-	normalize_marker_scene_item(item);
-	return item;
+	return finder.found ? finder.found : obs_scene_add(scene, markerSource);
 }
 
 void ZoominatorController::hideMarkerInScene(obs_scene_t *scene)
@@ -2950,10 +2949,6 @@ void ZoominatorController::flashMarker(obs_source_t *scene, float x, float y)
 		markerClickFlashFadeOutEndMs = markerClickFlashHoldUntilMs + kMarkerFadeOutMs;
 	}
 	markerClickScene = OBSGetWeakRef(scene);
-	markerClickHasPenPressure = false;
-#if defined(__linux__)
-	markerClickHasPenPressure = pointinatorPenDown && pointinatorPenPressure > 0;
-#endif
 	ensureTicking(true);
 }
 
@@ -2962,7 +2957,6 @@ void ZoominatorController::clearMarkerFlash()
 	if (auto source = OBSGetStrongRef(markerClickScene))
 		hideMarkerInScene(obs_scene_from_source(source));
 	markerClickScene = nullptr;
-	markerClickHasPenPressure = false;
 	std::lock_guard<std::mutex> lock(inputMutex);
 	markerClickHasPos = false;
 	markerClickFlashStartMs = 0;
@@ -2978,8 +2972,7 @@ bool ZoominatorController::isMarkerFlashActive(qint64 nowMs) const
 
 int ZoominatorController::currentMarkerOpacity(qint64 nowMs)
 {
-	if (!showCursorMarker || !markerOnlyOnClick || !markerClickHasPos ||
-	    (markerClickHasPenPressure && !penAffectsCursorHalo))
+	if (!showCursorMarker || !markerOnlyOnClick || !markerClickHasPos)
 		return 0;
 
 	static constexpr qint64 kMarkerFadeInMs = 110;
@@ -3001,7 +2994,8 @@ int ZoominatorController::currentMarkerOpacity(qint64 nowMs)
 	return (int)std::round((1.0 - smoothstep(tOut)) * 255.0);
 }
 
-void ZoominatorController::updateMarkerPosition(obs_scene_t *scene, double x, double y, int opacity255)
+void ZoominatorController::updateMarkerPosition(obs_scene_t *scene, double x, double y, int opacity255,
+						 float scale)
 {
 	if (!showCursorMarker)
 		return;
@@ -3022,21 +3016,14 @@ void ZoominatorController::updateMarkerPosition(obs_scene_t *scene, double x, do
 	if (!scene_item_pointer_is_live(scene, item))
 		return;
 
-	normalize_marker_scene_item(item);
-	if (penAffectsCursorHalo && markerClickHasPenPressure) {
-		const vec2 scale{5.0f, 5.0f};
-		obs_sceneitem_set_scale(item, &scale);
-	}
+	obs_sceneitem_defer_update_begin(item);
+	normalize_marker_scene_item(item, scale);
 
 	vec2 pos{};
 	pos.x = (float)x;
 	pos.y = (float)y;
 	obs_sceneitem_set_pos(item, &pos);
-
-	if (!obs_sceneitem_visible(item)) {
-		obs_sceneitem_set_visible(item, true);
-		obs_sceneitem_set_order(item, OBS_ORDER_MOVE_TOP);
-	}
+	obs_sceneitem_defer_update_end(item);
 }
 
 void ZoominatorController::captureOriginal(obs_sceneitem_t *item)
@@ -3261,7 +3248,7 @@ void ZoominatorController::applyZoomToScene(double t)
 	};
 
 	const double tt = t;
-	const double centering = tt * tt;
+	const double centering = 0.65 * tt * tt;
 	const double zTarget = (renderedZoomFactor <= 1.0) ? 1.0 : renderedZoomFactor;
 	const double z = 1.0 + (zTarget - 1.0) * tt;
 
@@ -3665,6 +3652,10 @@ void ZoominatorController::applyZoomWithinItemBounds(double z, float fx, float f
 		double v = origCrop.t + visH * 0.5;
 		if (zoomAnchor != ZoomAnchorMode::CanvasCenter)
 			toSource(fx, fy, u, v);
+		if (zoomAnchor == ZoomAnchorMode::CursorFollow && followEdgeZonePct == 0) {
+			u = zoominator::relaxed_crop_center(origCrop.l + visW * 0.5, u, origCrop.l, visW, visW / z);
+			v = zoominator::relaxed_crop_center(origCrop.t + visH * 0.5, v, origCrop.t, visH, visH / z);
+		}
 
 		zoominator::ItemCrop crop;
 		if (!zoominator::box_zoom_crop(srcW, srcH, origCrop, z, u, v, crop))
@@ -3730,9 +3721,17 @@ void ZoominatorController::onTick()
 	     (!zoomTickWanted && !showMarkerWhenNotZoomed && (!focusItem || focusScene.Get() != currentScene.Get()))))
 		clearMarkerFlash();
 
+#if defined(__linux__)
+	const bool penHaloActive = updatePenHalo(currentScene);
+#else
+	constexpr bool penHaloActive = false;
+#endif
+
 	/* A Focus Zone already applies its own crop. The flash uses the canvas
 	 * position captured through that crop and can render without manual zoom. */
 	if (!zoomTickWanted) {
+		if (penHaloActive)
+			return;
 		if (markerClickHasPos) {
 			const int opacity = currentMarkerOpacity(nowMs);
 			auto *scene = obs_scene_from_source(currentScene);
@@ -3769,7 +3768,7 @@ void ZoominatorController::onTick()
 
 	/* All marker scene-graph mutation happens here, on the main thread, using
 	 * the placement the graphics tick published. */
-	if (obs_scene_t *sc = sceneSource ? obs_scene_from_source(sceneSource) : nullptr) {
+	if (auto *sc = penHaloActive ? nullptr : obs_scene_from_source(sceneSource)) {
 		bool markerVisible = false;
 		double markerX = 0.0, markerY = 0.0;
 		{
@@ -3865,7 +3864,8 @@ void ZoominatorController::videoTick(double seconds)
 	const int dir = animDir.load(std::memory_order_relaxed);
 	/* Ease changes to the zoom target from wheel notches or pen pressure.
 	 * During zoom-out, the animation alone brings the view back to 1×. */
-	const double target = boostedZoomFactor(zoomFactor);
+	const double boost = manualPenBoost.advance(penZoomBoost.load(std::memory_order_relaxed), tickDeltaSeconds);
+	const double target = zoomFactor > 1.0 ? zoomFactor + (zoomFactor - 1.0) * boost : zoomFactor;
 	if (dir >= 0 && target > 1.0) {
 		const double response = 1.0 - std::exp(-kWheelZoomSmoothingRate * penSmoothingRate() * tickDeltaSeconds);
 		renderedZoomFactor += (target - renderedZoomFactor) * response;
@@ -3902,7 +3902,11 @@ void ZoominatorController::finishZoomOnMainThread()
 	tickingWanted.store(false, std::memory_order_release);
 	const bool keepMarkerFlash = showMarkerWhenNotZoomed && isMarkerFlashActive(QDateTime::currentMSecsSinceEpoch());
 	resetState(keepMarkerFlash);
+#if defined(__linux__)
+	ensureTicking(keepMarkerFlash || penHaloScene || (hasPenPressure() && penAffectsCursorHalo && showCursorMarker));
+#else
 	ensureTicking(keepMarkerFlash);
+#endif
 
 	obs_source_t *staleRef = nullptr;
 	{
@@ -5183,6 +5187,7 @@ void ZoominatorController::processPointinatorFrame(const PointinatorFrame &frame
 	if (shuttingDown)
 		return;
 	if (frame.device == PointinatorFrame::Device::Pen) {
+		const bool hadPressure = hasPenPressure();
 		const bool penPressed = frame.tipDown.value_or(false) && !pointinatorPenDown;
 		if (frame.tipDown.has_value())
 			pointinatorPenDown = *frame.tipDown;
@@ -5191,8 +5196,14 @@ void ZoominatorController::processPointinatorFrame(const PointinatorFrame &frame
 		else if (penPressed || !pointinatorPenDown)
 			pointinatorPenPressure = 0;
 		updatePenZoomBoost();
-		if (penPressed)
-			flashPointinatorMarker();
+		if (hasPenPressure()) {
+			if (!hadPressure && markerClickHasPos)
+				clearMarkerFlash();
+			if (penAffectsCursorHalo && showCursorMarker)
+				ensureTicking(true);
+		} else if (hadPressure) {
+			clearPenHalo();
+		}
 		return;
 	}
 	if (!frame.button)
@@ -5219,7 +5230,7 @@ void ZoominatorController::processPointinatorFrame(const PointinatorFrame &frame
 
 void ZoominatorController::flashPointinatorMarker()
 {
-	if (!showCursorMarker || !markerOnlyOnClick)
+	if (!showCursorMarker || !markerOnlyOnClick || hasPenPressure())
 		return;
 
 	OBSSourceAutoRelease sceneSource = obs_frontend_get_current_scene();
@@ -5241,14 +5252,45 @@ void ZoominatorController::flashPointinatorMarker()
 	}
 }
 
+bool ZoominatorController::hasPenPressure() const
+{
+	return pointinatorPenDown && pointinatorPenPressure > 0;
+}
+
+bool ZoominatorController::updatePenHalo(obs_source_t *sceneSource)
+{
+	if (!hasPenPressure() || !penAffectsCursorHalo || !showCursorMarker) {
+		clearPenHalo();
+		return false;
+	}
+	if (penHaloScene && OBSGetStrongRef(penHaloScene).Get() != sceneSource)
+		clearPenHalo();
+
+	auto *scene = obs_scene_from_source(sceneSource);
+	vec3 point{};
+	if (map_visible_pipewire_cursor(scene, point)) {
+		updateMarkerPosition(scene, point.x, point.y, 255, 5.0f);
+		if (!penHaloScene)
+			penHaloScene = OBSGetWeakRef(sceneSource);
+	} else {
+		clearPenHalo();
+	}
+	// Keep sampling throughout contact if the pen crosses between captures.
+	return true;
+}
+
+void ZoominatorController::clearPenHalo()
+{
+	if (auto source = OBSGetStrongRef(penHaloScene))
+		hideMarkerInScene(obs_scene_from_source(source));
+	penHaloScene = nullptr;
+}
+
 void ZoominatorController::updatePenZoomBoost()
 {
-	const double pressure = pointinatorPenDown ? pointinatorPenPressure / 65535.0 : 0.0;
+	const double pressure = hasPenPressure() ? pointinatorPenPressure / 65535.0 : 0.0;
 	const double boost = pressure * penPressureBoostPct / 100.0;
 	penZoomBoost.store(boost, std::memory_order_relaxed);
-	// Pressure can arrive after tip down. Keep the pressure treatment through the fade.
-	if (pointinatorPenDown && pointinatorPenPressure > 0 && markerClickHasPos)
-		markerClickHasPenPressure = true;
 }
 
 void ZoominatorController::releasePointinatorHold()
@@ -5274,6 +5316,7 @@ void ZoominatorController::installHooks()
 				pointinatorPenDown = false;
 				pointinatorPenPressure = 0;
 				updatePenZoomBoost();
+				clearPenHalo();
 				releasePointinatorHold();
 			}
 			emit pointinatorInputActiveChanged(active);
@@ -5284,6 +5327,8 @@ void ZoominatorController::installHooks()
 			releasePointinatorHold();
 		pointinatorInput->setEnabled(pointinatorInputEnabled && waylandSession);
 		updatePenZoomBoost();
+		if (hasPenPressure() && penAffectsCursorHalo && showCursorMarker)
+			ensureTicking(true);
 	}
 
 	const bool usePortal = waylandShortcutsEnabled && waylandSession;

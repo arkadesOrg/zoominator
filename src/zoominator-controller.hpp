@@ -196,7 +196,7 @@ private:
 	void ensureMarkerFilter();
 	void applyMarkerOpacity(int opacity255);
 	void updateMarkerAppearance();
-	void updateMarkerPosition(obs_scene_t *scene, double x, double y, int opacity255);
+	void updateMarkerPosition(obs_scene_t *scene, double x, double y, int opacity255, float scale = 1.0f);
 	bool captureMarkerClickPosition();
 	void flashMarker(obs_source_t *scene, float x, float y);
 	void clearMarkerFlash();
@@ -255,7 +255,7 @@ private:
 	double renderedZoomFactor = 1.0;
 	// Pointinator runs on the main thread. Manual zoom also reads this on the video thread.
 	std::atomic<double> penZoomBoost{0.0};
-	double boostedZoomFactor(double baseZoom) const;
+	zoominator::PenZoomEnvelope manualPenBoost;
 	double penAnimationRate() const;
 	double penSmoothingRate() const;
 	std::atomic<int> animDir{0};
@@ -290,7 +290,6 @@ private:
 	float markerClickX = 0.0f;
 	float markerClickY = 0.0f;
 	OBSWeakSource markerClickScene;
-	bool markerClickHasPenPressure = false;
 	uint32_t markerAppearanceHash = 0;
 	int markerCurrentOpacity = -1;
 	obs_source_t *markerFilter = nullptr;
@@ -337,6 +336,7 @@ private:
 	obs_sceneitem_crop focusLastCrop{};
 	QSize focusCaptureSize;
 	zoominator::ZoomAnimation focusAnimation;
+	zoominator::PenZoomEnvelope focusPenBoost;
 	double focusRenderedZoomFactor = 1.0;
 
 	QString sceneItemKey(obs_sceneitem_t *item) const;
@@ -406,6 +406,10 @@ private:
 	uint pointinatorPenPressure = 0;
 	void updatePenZoomBoost();
 	void flashPointinatorMarker();
+	bool hasPenPressure() const;
+	bool updatePenHalo(obs_source_t *sceneSource);
+	void clearPenHalo();
+	OBSWeakSource penHaloScene;
 	void processPointinatorFrame(const PointinatorFrame &frame);
 	void releasePointinatorHold();
 	QElapsedTimer pointinatorLogTimer;
