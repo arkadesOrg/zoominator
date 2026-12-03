@@ -98,6 +98,19 @@ void PointinatorInput::setEnabled(bool enabled)
 		blog(LOG_INFO, "[Zoominator] Pointinator: waiting for the companion.");
 }
 
+bool PointinatorInput::isActive() const
+{
+	return active;
+}
+
+void PointinatorInput::setActive(bool on)
+{
+	if (active == on)
+		return;
+	active = on;
+	emit activeChanged(on);
+}
+
 void PointinatorInput::ownerChanged(const QString &, const QString &, const QString &newOwner)
 {
 	if (owner == newOwner)
@@ -134,6 +147,7 @@ void PointinatorInput::startSession(const QString &newOwner)
 			stopSession();
 			return;
 		}
+		setActive(true);
 		blog(LOG_INFO, "[Zoominator] Pointinator: input session started.");
 	});
 }
@@ -147,6 +161,8 @@ void PointinatorInput::inputFrame(qulonglong timestampUs, const QString &output,
 
 	if (const auto frame = decode_frame(timestampUs, output, x, y, changes)) {
 		lastTimestampUs = timestampUs;
+		// The companion can send the first frame just as Qt queues the Start reply.
+		setActive(true);
 		emit frameReceived(*frame);
 	}
 }
@@ -166,6 +182,7 @@ void PointinatorInput::stopSession()
 	owner.clear();
 	sessionPath.clear();
 	lastTimestampUs = 0;
+	setActive(false);
 }
 
 void PointinatorInput::stop()

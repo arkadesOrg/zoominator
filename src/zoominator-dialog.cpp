@@ -18,6 +18,7 @@ void signal_handler_disconnect(struct signal_handler *handler, const char *signa
 			       void (*callback)(void *, struct calldata *), void *data);
 }
 
+#include <QStandardItemModel>
 #include <QCheckBox>
 #include <QColor>
 #include <QColorDialog>
@@ -327,6 +328,18 @@ void ZoominatorDialog::buildUi()
 		cmbMode = new QComboBox(page);
 		cmbMode->addItem(T("Dialog.Mode.Hold"), "hold");
 		cmbMode->addItem(T("Dialog.Mode.Toggle"), "toggle");
+		if (offerPortal) {
+			auto &controller = ZoominatorController::instance();
+			const auto updateHold = [this](bool active) {
+				auto *model = qobject_cast<QStandardItemModel *>(cmbMode->model());
+				auto *hold = model ? model->item(cmbMode->findData(QStringLiteral("hold"))) : nullptr;
+				if (hold)
+					hold->setEnabled(active);
+				cmbMode->setToolTip(active ? QString() : T("Dialog.Mode.HoldRequiresPointinator"));
+			};
+			connect(&controller, &ZoominatorController::pointinatorInputActiveChanged, this, updateHold);
+			updateHold(controller.pointinatorInputActive());
+		}
 		lay->addWidget(mkField(T("Dialog.Behavior"), cmbMode));
 		lay->addSpacing(16);
 
@@ -459,13 +472,18 @@ void ZoominatorDialog::buildUi()
 		const auto updateTriggerFields = [this, nativeWayland, triggerField, followField]() {
 			const bool portal = nativeWayland || (chkWaylandShortcuts && chkWaylandShortcuts->isChecked());
 			const bool mouse = cmbTrigger->currentData().toString() == "mouse";
-			triggerField->setVisible(!portal);
+			const bool pointinatorHold = chkPointinatorInput && chkPointinatorInput->isChecked() &&
+						     cmbMode->currentData().toString() == "hold";
+			triggerField->setVisible(!portal && !pointinatorHold);
 			followField->setVisible(!portal);
-			rowHotkeyWidget->setVisible(!portal && !mouse);
-			rowMouseWidget->setVisible(!portal && mouse);
-			rowModifiersWidget->setVisible(!portal && mouse);
+			rowHotkeyWidget->setVisible(!portal && !mouse && !pointinatorHold);
+			rowMouseWidget->setVisible(pointinatorHold || (!portal && mouse));
+			rowModifiersWidget->setVisible(!portal && mouse && !pointinatorHold);
 		};
 		connect(cmbTrigger, &QComboBox::currentIndexChanged, this, updateTriggerFields);
+		connect(cmbMode, &QComboBox::currentIndexChanged, this, updateTriggerFields);
+		if (chkPointinatorInput)
+			connect(chkPointinatorInput, &QCheckBox::toggled, this, updateTriggerFields);
 		if (chkWaylandShortcuts)
 			connect(chkWaylandShortcuts, &QCheckBox::toggled, this, updateTriggerFields);
 		updateTriggerFields();

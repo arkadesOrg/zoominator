@@ -35,9 +35,11 @@ public:
 	~PointinatorInput() override;
 
 	void setEnabled(bool enabled);
+	bool isActive() const;
 
 signals:
 	void frameReceived(const PointinatorFrame &frame);
+	void activeChanged(bool active);
 
 private slots:
 	void ownerChanged(const QString &service, const QString &oldOwner, const QString &newOwner);
@@ -45,6 +47,7 @@ private slots:
 			const QDBusMessage &message);
 
 private:
+	void setActive(bool active);
 	void stop();
 	void stopSession();
 	void startSession(const QString &owner);
@@ -55,4 +58,5 @@ private:
 	QString sessionPath;
 	qulonglong lastTimestampUs = 0;
 	uint generation = 0;
+	bool active = false;
 };

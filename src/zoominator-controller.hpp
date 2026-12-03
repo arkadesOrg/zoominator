@@ -40,6 +40,7 @@ struct _XDisplay;
 class ZoominatorDialog;
 class WaylandShortcuts;
 class PointinatorInput;
+struct PointinatorFrame;
 
 class ZoominatorController final : public QObject {
 	Q_OBJECT
@@ -70,6 +71,7 @@ public:
 	void loadSettings();
 	void notifySettingsChanged();
 	void rebuildRuntimeHooks();
+	bool pointinatorInputActive() const;
 	void refreshFocusZones();
 
 	QString screenKey;
@@ -128,6 +130,7 @@ public:
 
 signals:
 	void settingsChanged();
+	void pointinatorInputActiveChanged(bool active);
 
 private slots:
 	void onTick();
@@ -154,6 +157,7 @@ private:
 	bool needsKeyboardHook() const;
 	bool needsMouseHook() const;
 	void toggleZoom();
+	void beginHoldZoom();
 	void onTriggerDown();
 	void onTriggerUp();
 	void beginWheelZoomGesture();
@@ -382,6 +386,9 @@ private:
 	int xiOpcode = 0;
 	WaylandShortcuts *waylandShortcuts = nullptr;
 	PointinatorInput *pointinatorInput = nullptr;
+	QString pointinatorHeldButton;
+	void processPointinatorFrame(const PointinatorFrame &frame);
+	void releasePointinatorHold();
 	QElapsedTimer pointinatorLogTimer;
 	QSocketNotifier *xiNotifier = nullptr;
 	bool linuxWheelZoomGrabInstalled = false;

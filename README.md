@@ -247,6 +247,8 @@ Motion-only frames can carry just `device`. Pointinator must continue delivering
 normal input to Wayland applications.
 
 In Zoominator, enable **Trigger → Enable Pointinator input** and click **Apply**.
-Enable debug logging to verify delivery in the OBS log. This endpoint delivers
-typed input frames inside Zoominator. Zoom behavior can subscribe to those frames
-in a follow-up.
+Once Pointinator connects, select **Target → Behavior → Hold**. Pick a **Mouse
+Button** under **Trigger** and click **Apply**. Include the capture under
+**Sources**. Pressing the button holds zoom and releasing it restores the view.
+The default **X1** corresponds to the mouse's **Back** button. Hold is
+unavailable on Wayland while the Pointinator session is disconnected.

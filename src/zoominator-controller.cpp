@@ -1160,6 +1160,9 @@ void ZoominatorController::startZoomOut()
 
 void ZoominatorController::resetState()
 {
+#if defined(__linux__)
+	pointinatorHeldButton.clear();
+#endif
 	zoomPressed = false;
 	zoomLatched = false;
 	zoomActive.store(false, std::memory_order_release);
@@ -3709,7 +3712,8 @@ void ZoominatorController::onTick()
 	bool mappedNow = false;
 #if defined(__linux__)
 	const bool nativeWayland = WaylandShortcuts::isNativeWayland();
-	if (nativeWayland || (waylandShortcutsEnabled && WaylandShortcuts::isWaylandSession())) {
+	if (nativeWayland || !pointinatorHeldButton.isEmpty() ||
+	    (waylandShortcutsEnabled && WaylandShortcuts::isWaylandSession())) {
 		mappedNow = mapPipeWireCursor(sceneSource ? obs_scene_from_source(sceneSource) : nullptr, cx, cy,
 					      sx, sy);
 		insideNow = mappedNow;
@@ -4549,7 +4553,15 @@ void ZoominatorController::onTriggerDown()
 		toggleZoom();
 		return;
 	}
+#if defined(__linux__)
+	if (WaylandShortcuts::isWaylandSession())
+		return;
+#endif
+	beginHoldZoom();
+}
 
+void ZoominatorController::beginHoldZoom()
+{
 	zoomPressed = true;
 	followHasPos = false;
 	lastCursorSampleValid = false;
@@ -4561,6 +4573,10 @@ void ZoominatorController::onTriggerDown()
 
 void ZoominatorController::onTriggerUp()
 {
+#if defined(__linux__)
+	if (!pointinatorHeldButton.isEmpty())
+		return;
+#endif
 	if (debug)
 		blog(LOG_INFO, "[Zoominator] Trigger UP");
 	zoomPressed = false;
@@ -5073,22 +5089,73 @@ bool ZoominatorController::needsMouseHook() const
 	return triggerType == "mouse" || showCursorMarker;
 }
 
+bool ZoominatorController::pointinatorInputActive() const
+{
+#if defined(__linux__)
+	return pointinatorInput && pointinatorInput->isActive();
+#else
+	return false;
+#endif
+}
+
+#if defined(__linux__)
+void ZoominatorController::processPointinatorFrame(const PointinatorFrame &frame)
+{
+	if (debug && (!pointinatorLogTimer.isValid() || pointinatorLogTimer.elapsed() >= 1000)) {
+		pointinatorLogTimer.start();
+		blog(LOG_INFO, "[Zoominator] Pointinator: received a %s frame.",
+		     frame.device == PointinatorFrame::Device::Pen ? "pen" : "mouse");
+	}
+
+	if (shuttingDown || frame.device != PointinatorFrame::Device::Mouse || !frame.button)
+		return;
+	const auto &button = *frame.button;
+	if (!button.pressed) {
+		if (button.name == pointinatorHeldButton)
+			releasePointinatorHold();
+		return;
+	}
+
+	const QString trigger = mouseButton == "x1" ? QStringLiteral("back")
+				: mouseButton == "x2" ? QStringLiteral("forward")
+						     : mouseButton;
+	if (hotkeyMode == "hold" && pointinatorInputActive() && button.name == trigger &&
+	    pointinatorHeldButton.isEmpty()) {
+		pointinatorHeldButton = button.name;
+		logi(debug, "[Zoominator] Pointinator: hold started.");
+		beginHoldZoom();
+	}
+}
+
+void ZoominatorController::releasePointinatorHold()
+{
+	if (pointinatorHeldButton.isEmpty())
+		return;
+	pointinatorHeldButton.clear();
+	if (zoomPressed && !shuttingDown)
+		onTriggerUp();
+}
+#endif
+
 void ZoominatorController::installHooks()
 {
 #if defined(__linux__)
 	const bool waylandSession = WaylandShortcuts::isWaylandSession();
 	if (!pointinatorInput && pointinatorInputEnabled && waylandSession) {
 		pointinatorInput = new PointinatorInput(this);
-		connect(pointinatorInput, &PointinatorInput::frameReceived, this, [this](const PointinatorFrame &frame) {
-			if (!debug || (pointinatorLogTimer.isValid() && pointinatorLogTimer.elapsed() < 1000))
-				return;
-			pointinatorLogTimer.start();
-			blog(LOG_INFO, "[Zoominator] Pointinator: received a %s frame.",
-			     frame.device == PointinatorFrame::Device::Pen ? "pen" : "mouse");
+		connect(pointinatorInput, &PointinatorInput::frameReceived, this,
+			&ZoominatorController::processPointinatorFrame);
+		connect(pointinatorInput, &PointinatorInput::activeChanged, this, [this](bool active) {
+			if (!active)
+				releasePointinatorHold();
+			emit pointinatorInputActiveChanged(active);
 		});
 	}
-	if (pointinatorInput)
+	if (pointinatorInput) {
+		if (hotkeyMode != "hold")
+			releasePointinatorHold();
 		pointinatorInput->setEnabled(pointinatorInputEnabled && waylandSession);
+	}
 
 	const bool usePortal = waylandShortcutsEnabled && waylandSession;
 	if (WaylandShortcuts::isNativeWayland() || usePortal) {
