@@ -249,7 +249,8 @@ normal input to Wayland applications.
 In Zoominator, enable **Trigger → Enable Pointinator input** and click **Apply**.
 Once Pointinator connects, select **Target → Behavior → Hold**. Pick a **Mouse
 Button** under **Trigger** and click **Apply**. Include the capture under
-**Sources**. Pressing the button holds zoom and releasing it restores the view.
+**Sources**. Hold the button for 350 ms to zoom. Releasing it restores the view.
+Single and double clicks with short presses do not trigger zoom.
 The default **X1** corresponds to the mouse's **Back** button. Hold is
 unavailable on Wayland while the Pointinator session is disconnected.
 
@@ -267,6 +268,7 @@ not zoomed** for clicks at the regular view.
 **Affect animation duration** lengthens zoom-in and zoom-out. **Affect animation
 speed** slows zoom and pointer-follow smoothing as pressure increases.
 
-With **Affect cursor halo** enabled, a ring five times its normal diameter
-follows the pen for as long as it reports pressure, at normal or zoomed
-magnification. With it disabled, pen pressure suppresses the halo.
+With **Affect cursor halo** enabled, a smoothed ring follows the pen while it
+reports pressure, at normal or zoomed magnification. Its diameter and stroke
+thickness grow with pressure, up to five times normal. With the option disabled,
+pen pressure suppresses the halo.

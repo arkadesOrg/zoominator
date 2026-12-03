@@ -28,11 +28,15 @@ inline double clamp_crop_center(double center, double start, double size, double
 	return std::clamp(center, start + half, start + size - half);
 }
 
-// Follow pointer motion while keeping some of the original framing.
-// Near a crop edge, move only as far as needed to keep the pointer visible.
+// Keep some of the original framing through the middle of the capture.
+// Near an edge, fade back to the cursor so the crop can meet the capture edge.
 inline double relaxed_crop_center(double anchor, double pointer, double start, double size, double viewSize)
 {
-	const double center = anchor + 0.65 * (pointer - anchor);
+	const double halfView = std::min(size, viewSize) * 0.5;
+	const double edgeDistance = std::min(pointer - start, start + size - pointer);
+	const double t = std::clamp((edgeDistance - halfView) / std::max(1.0, halfView), 0.0, 1.0);
+	const double relaxation = 0.35 * t * t * (3.0 - 2.0 * t);
+	const double center = pointer + relaxation * (anchor - pointer);
 	const double inside = 0.42 * viewSize;
 	return clamp_crop_center(std::clamp(center, pointer - inside, pointer + inside), start, size, viewSize);
 }

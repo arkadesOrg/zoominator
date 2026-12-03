@@ -324,6 +324,10 @@ ZoominatorController::ZoominatorController()
 	focusTimer.setInterval(16);
 	focusTimer.setTimerType(Qt::PreciseTimer);
 	connect(&focusTimer, &QTimer::timeout, this, &ZoominatorController::tickFocusZone);
+	pointinatorHoldTimer.setSingleShot(true);
+	pointinatorHoldTimer.setTimerType(Qt::PreciseTimer);
+	pointinatorHoldTimer.setInterval(350);
+	connect(&pointinatorHoldTimer, &QTimer::timeout, this, &ZoominatorController::startPointinatorHold);
 #endif
 }
 
@@ -667,6 +671,7 @@ void ZoominatorController::shutdown()
 	finishFocusZoom();
 	shuttingDown = true;
 #if defined(__linux__)
+	releasePointinatorHold();
 	if (waylandShortcuts)
 		waylandShortcuts->setEnabled(false);
 	if (pointinatorInput)
@@ -1196,7 +1201,9 @@ void ZoominatorController::startZoomOut()
 void ZoominatorController::resetState(bool keepMarkerFlash)
 {
 #if defined(__linux__)
-	pointinatorHeldButton.clear();
+	if (!pointinatorHoldTimer.isActive())
+		pointinatorHeldButton.clear();
+	pointinatorHoldStarted = false;
 #endif
 	zoomPressed = false;
 	zoomLatched = false;
@@ -2571,6 +2578,17 @@ void ZoominatorController::tickFocusZone()
 			goal.setY(zoominator::relaxed_crop_center(anchor.y(), hover.cursor.y(), base.top, captureHeight,
 									viewHeight));
 		}
+		// If the last crop touched an edge and the goal still does, keep the
+		// edge fixed while the view size changes instead of easing off it.
+		const double halfWidth = viewWidth * 0.5;
+		const double halfHeight = viewHeight * 0.5;
+		if ((focusLastCrop.left == base.left && goal.x() <= base.left + halfWidth) ||
+		    (focusLastCrop.right == base.right && goal.x() >= w - base.right - halfWidth))
+			focusCenter.setX(goal.x());
+		if ((focusLastCrop.top == base.top && goal.y() <= base.top + halfHeight) ||
+		    (focusLastCrop.bottom == base.bottom && goal.y() >= h - base.bottom - halfHeight))
+			focusCenter.setY(goal.y());
+
 		const auto delta = goal - focusCenter;
 		const double speed = 1.0 + 0.65 * clampd(followSpeed, 0.25, 30.0);
 		const double step = zoominator::cursor_follow_step(delta.x(), delta.y(), viewWidth, viewHeight, speed,
@@ -3248,7 +3266,7 @@ void ZoominatorController::applyZoomToScene(double t)
 	};
 
 	const double tt = t;
-	const double centering = 0.65 * tt * tt;
+	const double centering = tt * tt;
 	const double zTarget = (renderedZoomFactor <= 1.0) ? 1.0 : renderedZoomFactor;
 	const double z = 1.0 + (zTarget - 1.0) * tt;
 
@@ -5215,15 +5233,12 @@ void ZoominatorController::processPointinatorFrame(const PointinatorFrame &frame
 		return;
 	}
 
-	const QString trigger = mouseButton == "x1" ? QStringLiteral("back")
-				: mouseButton == "x2" ? QStringLiteral("forward")
-						     : mouseButton;
-	// Keep the focus crop in place for clicks during an active focus zoom.
-	if (!focusItem && hotkeyMode == "hold" && pointinatorInputActive() && button.name == trigger &&
+	// A click passes through to the application. Start manual zoom only
+	// if the configured button remains down when the hold timer fires.
+	if (!focusItem && hotkeyMode == "hold" && button.name == pointinatorTriggerButton() &&
 	    pointinatorHeldButton.isEmpty()) {
 		pointinatorHeldButton = button.name;
-		logi(debug, "[Zoominator] Pointinator: hold started.");
-		beginHoldZoom();
+		pointinatorHoldTimer.start();
 	}
 	flashPointinatorMarker();
 }
@@ -5269,9 +5284,24 @@ bool ZoominatorController::updatePenHalo(obs_source_t *sceneSource)
 	auto *scene = obs_scene_from_source(sceneSource);
 	vec3 point{};
 	if (map_visible_pipewire_cursor(scene, point)) {
-		updateMarkerPosition(scene, point.x, point.y, 255, 5.0f);
-		if (!penHaloScene)
+		const QPointF sample(point.x, point.y);
+		const double pressure = pointinatorPenPressure / 65535.0;
+		if (penHaloFrame.isValid()) {
+			const double seconds = std::clamp(penHaloFrame.restart() / 1000.0, 0.0, 0.05);
+			const auto delta = sample - penHaloPosition;
+			const double distance = std::hypot(delta.x(), delta.y());
+			// A small dead band absorbs sub-pixel motion from the capture.
+			if (distance > 1.5)
+				penHaloPosition += delta * ((1.0 - 1.5 / distance) * -std::expm1(-seconds / 0.035));
+			penHaloPressure += (pressure - penHaloPressure) * -std::expm1(-seconds / 0.055);
+		} else {
+			penHaloPosition = sample;
+			penHaloPressure = pressure;
+			penHaloFrame.start();
 			penHaloScene = OBSGetWeakRef(sceneSource);
+		}
+		const float scale = (float)(1.0 + 4.0 * penHaloPressure);
+		updateMarkerPosition(scene, penHaloPosition.x(), penHaloPosition.y(), 255, scale);
 	} else {
 		clearPenHalo();
 	}
@@ -5284,6 +5314,7 @@ void ZoominatorController::clearPenHalo()
 	if (auto source = OBSGetStrongRef(penHaloScene))
 		hideMarkerInScene(obs_scene_from_source(source));
 	penHaloScene = nullptr;
+	penHaloFrame.invalidate();
 }
 
 void ZoominatorController::updatePenZoomBoost()
@@ -5293,12 +5324,35 @@ void ZoominatorController::updatePenZoomBoost()
 	penZoomBoost.store(boost, std::memory_order_relaxed);
 }
 
+QString ZoominatorController::pointinatorTriggerButton() const
+{
+	if (mouseButton == "x1")
+		return QStringLiteral("back");
+	if (mouseButton == "x2")
+		return QStringLiteral("forward");
+	return mouseButton;
+}
+
+void ZoominatorController::startPointinatorHold()
+{
+	if (shuttingDown || focusItem || hotkeyMode != "hold" || !pointinatorInputActive() ||
+	    pointinatorHeldButton != pointinatorTriggerButton()) {
+		pointinatorHeldButton.clear();
+		return;
+	}
+
+	pointinatorHoldStarted = true;
+	logi(debug, "[Zoominator] Pointinator: hold started.");
+	beginHoldZoom();
+}
+
 void ZoominatorController::releasePointinatorHold()
 {
-	if (pointinatorHeldButton.isEmpty())
-		return;
+	pointinatorHoldTimer.stop();
 	pointinatorHeldButton.clear();
-	if (zoomPressed && !shuttingDown)
+	const bool started = pointinatorHoldStarted;
+	pointinatorHoldStarted = false;
+	if (started && zoomPressed && !shuttingDown)
 		onTriggerUp();
 }
 #endif
@@ -5323,7 +5377,8 @@ void ZoominatorController::installHooks()
 		});
 	}
 	if (pointinatorInput) {
-		if (hotkeyMode != "hold")
+		if (hotkeyMode != "hold" ||
+		    (!pointinatorHeldButton.isEmpty() && pointinatorHeldButton != pointinatorTriggerButton()))
 			releasePointinatorHold();
 		pointinatorInput->setEnabled(pointinatorInputEnabled && waylandSession);
 		updatePenZoomBoost();

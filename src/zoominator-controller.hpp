@@ -402,6 +402,10 @@ private:
 	WaylandShortcuts *waylandShortcuts = nullptr;
 	PointinatorInput *pointinatorInput = nullptr;
 	QString pointinatorHeldButton;
+	QTimer pointinatorHoldTimer;
+	bool pointinatorHoldStarted = false;
+	QString pointinatorTriggerButton() const;
+	void startPointinatorHold();
 	bool pointinatorPenDown = false;
 	uint pointinatorPenPressure = 0;
 	void updatePenZoomBoost();
@@ -410,6 +414,9 @@ private:
 	bool updatePenHalo(obs_source_t *sceneSource);
 	void clearPenHalo();
 	OBSWeakSource penHaloScene;
+	QElapsedTimer penHaloFrame;
+	QPointF penHaloPosition;
+	double penHaloPressure = 0.0;
 	void processPointinatorFrame(const PointinatorFrame &frame);
 	void releasePointinatorHold();
 	QElapsedTimer pointinatorLogTimer;
