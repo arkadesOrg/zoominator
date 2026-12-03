@@ -98,6 +98,9 @@ public:
 
 	double zoomFactor = 2.0;
 	int penPressureBoostPct = 50;
+	std::atomic<bool> penAffectsAnimationDuration{false};
+	std::atomic<bool> penAffectsSmoothingSpeed{false};
+	bool penAffectsCursorHalo = false;
 	double wheelZoomInStep = 0.20;
 	double wheelZoomOutStep = 0.20;
 	double wheelZoomMinimum = 1.0;
@@ -151,7 +154,7 @@ private:
 #endif
 	void startZoomIn();
 	void startZoomOut();
-	void resetState();
+	void resetState(bool keepMarkerFlash = false);
 	void rebuildTriggersFromSettings();
 	void installHooks();
 	void uninstallHooks();
@@ -194,6 +197,8 @@ private:
 	void updateMarkerAppearance();
 	void updateMarkerPosition(obs_scene_t *scene, double x, double y, int opacity255);
 	bool captureMarkerClickPosition();
+	void flashMarker(obs_source_t *scene, float x, float y, bool fromPen = false);
+	void clearMarkerFlash();
 	bool isMarkerFlashActive(qint64 nowMs) const;
 	int currentMarkerOpacity(qint64 nowMs);
 	void applyZoomToScene(double t);
@@ -250,6 +255,8 @@ private:
 	// Pointinator runs on the main thread. Manual zoom also reads this on the video thread.
 	std::atomic<double> penZoomBoost{0.0};
 	double boostedZoomFactor(double baseZoom) const;
+	double penAnimationRate() const;
+	double penSmoothingRate() const;
 	std::atomic<int> animDir{0};
 
 	bool followHasPos = false;
@@ -281,6 +288,9 @@ private:
 	bool markerClickHasPos = false;
 	float markerClickX = 0.0f;
 	float markerClickY = 0.0f;
+	OBSWeakSource markerClickScene;
+	bool markerClickFromPen = false;
+	float markerClickScale = 1.0f;
 	uint32_t markerAppearanceHash = 0;
 	int markerCurrentOpacity = -1;
 	obs_source_t *markerFilter = nullptr;
@@ -395,6 +405,7 @@ private:
 	bool pointinatorPenDown = false;
 	uint pointinatorPenPressure = 0;
 	void updatePenZoomBoost();
+	void flashPointinatorMarker(bool fromPen);
 	void processPointinatorFrame(const PointinatorFrame &frame);
 	void releasePointinatorHold();
 	QElapsedTimer pointinatorLogTimer;

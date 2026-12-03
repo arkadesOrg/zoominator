@@ -257,3 +257,12 @@ unavailable on Wayland while the Pointinator session is disconnected.
 zoom, including focus-zone zoom. At the default 50%, full pressure raises a
 2× zoom to 2.5×. Lifting the pen eases back to 2×. Set the boost to **Off** to
 keep zoom independent of pressure.
+
+Enable **Advanced → Show click halo** to flash a ring on Pointinator mouse
+presses and pen taps. The halo uses the visible PipeWire capture's cursor
+position. It works during Focus Zone and manual zoom. Enable **Show halo when
+not zoomed** for clicks at the regular view.
+
+The checkboxes next to **Pen pressure boost** optionally shorten the zoom
+animations, speed up zoom and pointer-follow smoothing, and enlarge and thicken
+the pen tap halo as pressure increases.

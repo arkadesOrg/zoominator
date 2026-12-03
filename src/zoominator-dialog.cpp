@@ -550,7 +550,31 @@ void ZoominatorDialog::buildUi()
 			spPenPressureBoost->setSuffix(T("Unit.Percent"));
 			spPenPressureBoost->setSpecialValueText(T("Dialog.PenPressureBoost.Off"));
 			spPenPressureBoost->setToolTip(T("Dialog.PenPressureBoost.Help"));
-			lay->addWidget(mkField(T("Dialog.PenPressureBoost"), spPenPressureBoost));
+			chkPenAnimationDuration = new QCheckBox(T("Dialog.PenPressureBoost.AnimationDuration"), page);
+			chkPenAnimationDuration->setToolTip(T("Dialog.PenPressureBoost.AnimationDuration.Help"));
+			chkPenSmoothingSpeed = new QCheckBox(T("Dialog.PenPressureBoost.SmoothingSpeed"), page);
+			chkPenSmoothingSpeed->setToolTip(T("Dialog.PenPressureBoost.SmoothingSpeed.Help"));
+			chkPenCursorHalo = new QCheckBox(T("Dialog.PenPressureBoost.CursorHalo"), page);
+			chkPenCursorHalo->setToolTip(T("Dialog.PenPressureBoost.CursorHalo.Help"));
+
+			auto *penRow = new QHBoxLayout;
+			penRow->setSpacing(12);
+			penRow->addWidget(mkField(T("Dialog.PenPressureBoost"), spPenPressureBoost), 0, Qt::AlignTop);
+			auto *penOptions = new QVBoxLayout;
+			penOptions->addWidget(chkPenAnimationDuration);
+			penOptions->addWidget(chkPenSmoothingSpeed);
+			penOptions->addWidget(chkPenCursorHalo);
+			penRow->addLayout(penOptions);
+			penRow->addStretch();
+			lay->addLayout(penRow);
+
+			const auto syncPenOptions = [this](int boost) {
+				chkPenAnimationDuration->setEnabled(boost > 0);
+				chkPenSmoothingSpeed->setEnabled(boost > 0);
+				chkPenCursorHalo->setEnabled(boost > 0);
+			};
+			connect(spPenPressureBoost, &QSpinBox::valueChanged, this, syncPenOptions);
+			syncPenOptions(spPenPressureBoost->value());
 		}
 		lay->addSpacing(12);
 
@@ -1040,8 +1064,12 @@ void ZoominatorDialog::loadFromController()
 
 	{
 		spZoom->setValue(c.zoomFactor);
-		if (spPenPressureBoost)
+		if (spPenPressureBoost) {
 			spPenPressureBoost->setValue(c.penPressureBoostPct);
+			chkPenAnimationDuration->setChecked(c.penAffectsAnimationDuration);
+			chkPenSmoothingSpeed->setChecked(c.penAffectsSmoothingSpeed);
+			chkPenCursorHalo->setChecked(c.penAffectsCursorHalo);
+		}
 		spWheelZoomInStep->setValue(c.wheelZoomInStep);
 		spWheelZoomOutStep->setValue(c.wheelZoomOutStep);
 		spWheelZoomMinimum->setValue(c.wheelZoomMinimum);
@@ -1114,8 +1142,12 @@ bool ZoominatorDialog::applySettings(bool updateRuntime)
 	c.hotkeySequence = editHotkey->keySequence().toString(QKeySequence::NativeText);
 
 	c.zoomFactor = spZoom->value();
-	if (spPenPressureBoost)
+	if (spPenPressureBoost) {
 		c.penPressureBoostPct = spPenPressureBoost->value();
+		c.penAffectsAnimationDuration = chkPenAnimationDuration->isChecked();
+		c.penAffectsSmoothingSpeed = chkPenSmoothingSpeed->isChecked();
+		c.penAffectsCursorHalo = chkPenCursorHalo->isChecked();
+	}
 	c.wheelZoomInStep = spWheelZoomInStep->value();
 	c.wheelZoomOutStep = spWheelZoomOutStep->value();
 	c.wheelZoomMinimum = spWheelZoomMinimum->value();

@@ -89,6 +89,9 @@ private:
 
 	QDoubleSpinBox *spZoom = nullptr;
 	QSpinBox *spPenPressureBoost = nullptr;
+	QCheckBox *chkPenAnimationDuration = nullptr;
+	QCheckBox *chkPenSmoothingSpeed = nullptr;
+	QCheckBox *chkPenCursorHalo = nullptr;
 	QDoubleSpinBox *spWheelZoomInStep = nullptr;
 	QDoubleSpinBox *spWheelZoomOutStep = nullptr;
 	QDoubleSpinBox *spWheelZoomMinimum = nullptr;
