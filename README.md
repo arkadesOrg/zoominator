@@ -252,3 +252,8 @@ Button** under **Trigger** and click **Apply**. Include the capture under
 **Sources**. Pressing the button holds zoom and releasing it restores the view.
 The default **X1** corresponds to the mouse's **Back** button. Hold is
 unavailable on Wayland while the Pointinator session is disconnected.
+
+**Advanced → Pen pressure boost** adjusts how much pressure adds to an active
+zoom, including focus-zone zoom. At the default 50%, full pressure raises a
+2× zoom to 2.5×. Lifting the pen eases back to 2×. Set the boost to **Off** to
+keep zoom independent of pressure.

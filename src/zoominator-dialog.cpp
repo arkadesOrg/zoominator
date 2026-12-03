@@ -543,6 +543,15 @@ void ZoominatorDialog::buildUi()
 		zoomRow->addWidget(mkField(T("Dialog.AnimateIn"), spIn), 1);
 		zoomRow->addWidget(mkField(T("Dialog.AnimateOut"), spOut), 1);
 		lay->addLayout(zoomRow);
+		if (offerPortal) {
+			spPenPressureBoost = new QSpinBox(page);
+			spPenPressureBoost->setRange(0, 100);
+			spPenPressureBoost->setSingleStep(5);
+			spPenPressureBoost->setSuffix(T("Unit.Percent"));
+			spPenPressureBoost->setSpecialValueText(T("Dialog.PenPressureBoost.Off"));
+			spPenPressureBoost->setToolTip(T("Dialog.PenPressureBoost.Help"));
+			lay->addWidget(mkField(T("Dialog.PenPressureBoost"), spPenPressureBoost));
+		}
 		lay->addSpacing(12);
 
 		auto *wheelZoomRow = new QHBoxLayout;
@@ -1031,6 +1040,8 @@ void ZoominatorDialog::loadFromController()
 
 	{
 		spZoom->setValue(c.zoomFactor);
+		if (spPenPressureBoost)
+			spPenPressureBoost->setValue(c.penPressureBoostPct);
 		spWheelZoomInStep->setValue(c.wheelZoomInStep);
 		spWheelZoomOutStep->setValue(c.wheelZoomOutStep);
 		spWheelZoomMinimum->setValue(c.wheelZoomMinimum);
@@ -1103,6 +1114,8 @@ bool ZoominatorDialog::applySettings(bool updateRuntime)
 	c.hotkeySequence = editHotkey->keySequence().toString(QKeySequence::NativeText);
 
 	c.zoomFactor = spZoom->value();
+	if (spPenPressureBoost)
+		c.penPressureBoostPct = spPenPressureBoost->value();
 	c.wheelZoomInStep = spWheelZoomInStep->value();
 	c.wheelZoomOutStep = spWheelZoomOutStep->value();
 	c.wheelZoomMinimum = spWheelZoomMinimum->value();

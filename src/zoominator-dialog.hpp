@@ -88,6 +88,7 @@ private:
 	QCheckBox *chkRightWin = nullptr;
 
 	QDoubleSpinBox *spZoom = nullptr;
+	QSpinBox *spPenPressureBoost = nullptr;
 	QDoubleSpinBox *spWheelZoomInStep = nullptr;
 	QDoubleSpinBox *spWheelZoomOutStep = nullptr;
 	QDoubleSpinBox *spWheelZoomMinimum = nullptr;

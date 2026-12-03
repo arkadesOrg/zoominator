@@ -97,6 +97,7 @@ public:
 	bool modRightWin = false;
 
 	double zoomFactor = 2.0;
+	int penPressureBoostPct = 50;
 	double wheelZoomInStep = 0.20;
 	double wheelZoomOutStep = 0.20;
 	double wheelZoomMinimum = 1.0;
@@ -246,6 +247,9 @@ private:
 
 	double animT = 0.0;
 	double renderedZoomFactor = 1.0;
+	// Pointinator runs on the main thread. Manual zoom also reads this on the video thread.
+	std::atomic<double> penZoomBoost{0.0};
+	double boostedZoomFactor(double baseZoom) const;
 	std::atomic<int> animDir{0};
 
 	bool followHasPos = false;
@@ -323,6 +327,7 @@ private:
 	obs_sceneitem_crop focusLastCrop{};
 	QSize focusCaptureSize;
 	double focusProgress = 0.0;
+	double focusRenderedZoomFactor = 1.0;
 
 	QString sceneItemKey(obs_sceneitem_t *item) const;
 	OrigState readSceneItemTransform(obs_sceneitem_t *item) const;
@@ -387,6 +392,9 @@ private:
 	WaylandShortcuts *waylandShortcuts = nullptr;
 	PointinatorInput *pointinatorInput = nullptr;
 	QString pointinatorHeldButton;
+	bool pointinatorPenDown = false;
+	uint pointinatorPenPressure = 0;
+	void updatePenZoomBoost();
 	void processPointinatorFrame(const PointinatorFrame &frame);
 	void releasePointinatorHold();
 	QElapsedTimer pointinatorLogTimer;

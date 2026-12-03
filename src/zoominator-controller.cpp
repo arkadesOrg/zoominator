@@ -731,6 +731,7 @@ void ZoominatorController::loadSettings()
 	modRightWin = false;
 
 	zoomFactor = 2.0;
+	penPressureBoostPct = 50;
 	wheelZoomInStep = 0.20;
 	wheelZoomOutStep = 0.20;
 	wheelZoomMinimum = 1.0;
@@ -894,6 +895,8 @@ void ZoominatorController::loadSettings()
 
 	if (zoomFactor < 0.0)
 		zoomFactor = 0.0;
+	if (obs_data_has_user_value(data, "pen_pressure_boost_pct"))
+		penPressureBoostPct = (int)std::clamp(obs_data_get_int(data, "pen_pressure_boost_pct"), 0LL, 100LL);
 	if (obs_data_has_user_value(data, "wheel_zoom_in_step"))
 		wheelZoomInStep = obs_data_get_double(data, "wheel_zoom_in_step");
 	if (obs_data_has_user_value(data, "wheel_zoom_out_step"))
@@ -1045,6 +1048,7 @@ bool ZoominatorController::saveSettings()
 	obs_data_set_bool(data, "mod_right_win", modRightWin);
 
 	obs_data_set_double(data, "zoom_factor", zoomFactor);
+	obs_data_set_int(data, "pen_pressure_boost_pct", penPressureBoostPct);
 	obs_data_set_double(data, "wheel_zoom_in_step", wheelZoomInStep);
 	obs_data_set_double(data, "wheel_zoom_out_step", wheelZoomOutStep);
 	obs_data_set_double(data, "wheel_zoom_minimum", wheelZoomMinimum);
@@ -1126,6 +1130,13 @@ void ZoominatorController::ensureTicking(bool on)
 		if (tickTimer.isActive())
 			tickTimer.stop();
 	}
+}
+
+double ZoominatorController::boostedZoomFactor(double baseZoom) const
+{
+	if (baseZoom <= 1.0)
+		return baseZoom;
+	return baseZoom + (baseZoom - 1.0) * penZoomBoost.load(std::memory_order_relaxed);
 }
 
 void ZoominatorController::startZoomIn()
@@ -2405,6 +2416,8 @@ void ZoominatorController::tickFocusZone()
 	}
 
 	const bool inside = hover.zone >= 0;
+	// Returning the manual wheel zoom to 1× still leaves hover-to-zoom enabled.
+	const double hoverZoomFactor = zoomFactor > 1.0 ? zoomFactor : 2.0;
 	if (!focusItem) {
 		if (!inside) {
 			finishFocusZoom();
@@ -2428,6 +2441,7 @@ void ZoominatorController::tickFocusZone()
 		focusCaptureSize = hover.size;
 		focusActiveZone = hover.zone;
 		focusCenter = focusZones[(size_t)hover.zone].rect(hover.size).center();
+		focusRenderedZoomFactor = hoverZoomFactor;
 		focusLastCursor = hover.cursor;
 		focusIdleMs = 0;
 		const QString key = sceneItemKey(focusItem);
@@ -2461,10 +2475,12 @@ void ZoominatorController::tickFocusZone()
 	if (inside) {
 		focusIdleMs = hover.cursor == focusLastCursor ? focusIdleMs + elapsed : 0;
 		focusLastCursor = hover.cursor;
+		const double target = boostedZoomFactor(hoverZoomFactor);
+		const double response = 1.0 - std::exp(-kWheelZoomSmoothingRate * elapsed / 1000.0);
+		focusRenderedZoomFactor += (target - focusRenderedZoomFactor) * response;
+		if (std::fabs(target - focusRenderedZoomFactor) < 0.0001)
+			focusRenderedZoomFactor = target;
 	}
-
-	// Returning the manual wheel zoom to 1× still leaves hover-to-zoom enabled.
-	const double hoverZoomFactor = zoomFactor > 1.0 ? zoomFactor : 2.0;
 
 	if (inside && zoomAnchor == ZoomAnchorMode::CursorFollow && followMouseRuntimeEnabled &&
 	    (mouseIdleTimeoutMs == 0 || focusIdleMs < mouseIdleTimeoutMs)) {
@@ -2472,15 +2488,15 @@ void ZoominatorController::tickFocusZone()
 		if (followEdgeZonePct > 0) {
 			const double zoneRatio = followEdgeZonePct / 100.0;
 			goal.setX(zoominator::edge_zone_center(focusCenter.x(), goal.x(),
-							       (w - base.left - base.right) / hoverZoomFactor, zoneRatio));
+							       (w - base.left - base.right) / focusRenderedZoomFactor, zoneRatio));
 			goal.setY(zoominator::edge_zone_center(focusCenter.y(), goal.y(),
-							       (h - base.top - base.bottom) / hoverZoomFactor, zoneRatio));
+							       (h - base.top - base.bottom) / focusRenderedZoomFactor, zoneRatio));
 		}
 		const double speed = 2.0 + 1.35 * clampd(followSpeed, 0.25, 30.0);
 		focusCenter += (goal - focusCenter) * (1.0 - std::exp(-speed * elapsed / 1000.0));
 	}
 
-	const double zoom = 1.0 + (hoverZoomFactor - 1.0) * smoothstep(focusProgress);
+	const double zoom = 1.0 + (focusRenderedZoomFactor - 1.0) * smoothstep(focusProgress);
 	zoominator::ItemCrop crop;
 	if (!zoominator::box_zoom_crop(w, h, {base.left, base.top, base.right, base.bottom}, zoom,
 				      focusCenter.x(), focusCenter.y(), crop))
@@ -3779,15 +3795,14 @@ void ZoominatorController::videoTick(double seconds)
 	tickDeltaSeconds = clampd(seconds, 1.0 / 480.0, 1.0 / 20.0);
 
 	const int dir = animDir.load(std::memory_order_relaxed);
-	/* Wheel notches change the target immediately, but the rendered scale
-	 * approaches it exponentially. This keeps consecutive notches fluid and
-	 * remains frame-rate independent. The normal zoom-out animation owns the
-	 * path back to 1x, so do not also shrink the target during that animation. */
-	if (dir >= 0 && zoomFactor > 1.0) {
+	/* Ease changes to the zoom target from wheel notches or pen pressure.
+	 * During zoom-out, the animation alone brings the view back to 1×. */
+	const double target = boostedZoomFactor(zoomFactor);
+	if (dir >= 0 && target > 1.0) {
 		const double response = 1.0 - std::exp(-kWheelZoomSmoothingRate * tickDeltaSeconds);
-		renderedZoomFactor += (zoomFactor - renderedZoomFactor) * response;
-		if (std::fabs(zoomFactor - renderedZoomFactor) < 0.0001)
-			renderedZoomFactor = zoomFactor;
+		renderedZoomFactor += (target - renderedZoomFactor) * response;
+		if (std::fabs(target - renderedZoomFactor) < 0.0001)
+			renderedZoomFactor = target;
 	}
 	const int dur = (dir >= 0) ? animInMs : animOutMs;
 	animT += (double)dir * (tickDeltaSeconds * 1000.0) / (double)std::max(1, dur);
@@ -5107,7 +5122,17 @@ void ZoominatorController::processPointinatorFrame(const PointinatorFrame &frame
 		     frame.device == PointinatorFrame::Device::Pen ? "pen" : "mouse");
 	}
 
-	if (shuttingDown || frame.device != PointinatorFrame::Device::Mouse || !frame.button)
+	if (shuttingDown)
+		return;
+	if (frame.device == PointinatorFrame::Device::Pen) {
+		if (frame.tipDown.has_value())
+			pointinatorPenDown = *frame.tipDown;
+		if (frame.pressure.has_value())
+			pointinatorPenPressure = *frame.pressure;
+		updatePenZoomBoost();
+		return;
+	}
+	if (!frame.button)
 		return;
 	const auto &button = *frame.button;
 	if (!button.pressed) {
@@ -5125,6 +5150,12 @@ void ZoominatorController::processPointinatorFrame(const PointinatorFrame &frame
 		logi(debug, "[Zoominator] Pointinator: hold started.");
 		beginHoldZoom();
 	}
+}
+
+void ZoominatorController::updatePenZoomBoost()
+{
+	const double pressure = pointinatorPenDown ? pointinatorPenPressure / 65535.0 : 0.0;
+	penZoomBoost.store(pressure * penPressureBoostPct / 100.0, std::memory_order_relaxed);
 }
 
 void ZoominatorController::releasePointinatorHold()
@@ -5146,8 +5177,12 @@ void ZoominatorController::installHooks()
 		connect(pointinatorInput, &PointinatorInput::frameReceived, this,
 			&ZoominatorController::processPointinatorFrame);
 		connect(pointinatorInput, &PointinatorInput::activeChanged, this, [this](bool active) {
-			if (!active)
+			if (!active) {
+				pointinatorPenDown = false;
+				pointinatorPenPressure = 0;
+				updatePenZoomBoost();
 				releasePointinatorHold();
+			}
 			emit pointinatorInputActiveChanged(active);
 		});
 	}
@@ -5155,6 +5190,7 @@ void ZoominatorController::installHooks()
 		if (hotkeyMode != "hold")
 			releasePointinatorHold();
 		pointinatorInput->setEnabled(pointinatorInputEnabled && waylandSession);
+		updatePenZoomBoost();
 	}
 
 	const bool usePortal = waylandShortcutsEnabled && waylandSession;
