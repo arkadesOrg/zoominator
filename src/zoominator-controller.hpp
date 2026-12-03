@@ -11,7 +11,6 @@
 #include <QSocketNotifier>
 #include <QTimer>
 #include <QElapsedTimer>
-#include <QRectF>
 #include <QSize>
 #include <QString>
 #include <QHash>
@@ -21,6 +20,7 @@
 #include <vector>
 
 #include "capture-mapping.hpp"
+#include "focus-zone.hpp"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -119,8 +119,7 @@ public:
 
 	QSet<QString> includedSources;
 	bool autoZoom = false;
-	QString focusCapture;
-	QRectF focusZone{25.0, 25.0, 50.0, 50.0};
+	std::vector<zoominator::FocusZone> focusZones;
 
 signals:
 	void settingsChanged();
@@ -302,6 +301,11 @@ private:
 	QElapsedTimer focusDwell;
 	QElapsedTimer focusFrame;
 	OBSSceneItem focusCandidate;
+	int focusCandidateZone = -1;
+	int focusActiveZone = -1;
+	QPointF focusCenter;
+	QPoint focusLastCursor;
+	qint64 focusIdleMs = 0;
 	OBSSceneItem focusItem;
 	OBSSource focusScene;
 	OrigState focusOriginal;

@@ -51,6 +51,7 @@ endif()
 if(UNIX AND NOT APPLE)
   find_package(X11 REQUIRED COMPONENTS Xrandr Xi)
   target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE X11::X11 X11::Xrandr X11::Xi)
+  target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/focus-zones-widget.cpp src/focus-zones-widget.hpp)
 endif()
 
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE

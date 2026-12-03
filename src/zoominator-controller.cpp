@@ -721,8 +721,7 @@ void ZoominatorController::loadSettings()
 	portraitCover = true;
 	zoomWithinItemBounds = false;
 	autoZoom = false;
-	focusCapture.clear();
-	focusZone = QRectF(25.0, 25.0, 50.0, 50.0);
+	focusZones.clear();
 	showCursorMarker = false;
 	showMarkerWhenNotZoomed = false;
 	markerOnlyOnClick = true;
@@ -919,13 +918,24 @@ void ZoominatorController::loadSettings()
 	if (obs_data_has_user_value(data, "zoom_within_item_bounds"))
 		zoomWithinItemBounds = obs_data_get_bool(data, "zoom_within_item_bounds");
 	autoZoom = obs_data_get_bool(data, "focus_auto_zoom");
-	focusCapture = getStr("focus_capture");
-	if (obs_data_has_user_value(data, "focus_right_pct")) {
-		const double left = clampd(obs_data_get_double(data, "focus_left_pct"), 0.0, 100.0);
-		const double top = clampd(obs_data_get_double(data, "focus_top_pct"), 0.0, 100.0);
-		const double right = clampd(obs_data_get_double(data, "focus_right_pct"), 0.0, 100.0);
-		const double bottom = clampd(obs_data_get_double(data, "focus_bottom_pct"), 0.0, 100.0);
-		focusZone = QRectF(left, top, right - left, bottom - top);
+	auto readFocusAxis = [](obs_data_t *entry, const char *start, const char *end, const char *size) {
+		return zoominator::FocusAxis{clampd(obs_data_get_double(entry, start), 0.0, 100.0),
+					   clampd(obs_data_get_double(entry, end), 0.0, 100.0),
+					   (int)std::clamp(obs_data_get_int(entry, size), 0LL, 32768LL)};
+	};
+	if (obs_data_array_t *zones = obs_data_get_array(data, "focus_zones")) {
+		for (size_t i = 0; i < obs_data_array_count(zones); ++i) {
+			obs_data_t *entry = obs_data_array_item(zones, i);
+			focusZones.push_back({QString::fromUtf8(obs_data_get_string(entry, "capture")),
+					      readFocusAxis(entry, "left", "right", "width"),
+					      readFocusAxis(entry, "top", "bottom", "height")});
+			obs_data_release(entry);
+		}
+		obs_data_array_release(zones);
+	} else if (obs_data_has_user_value(data, "focus_right_pct") && !getStr("focus_capture").isEmpty()) {
+		focusZones.push_back({getStr("focus_capture"),
+				      readFocusAxis(data, "focus_left_pct", "focus_right_pct", "focus_width"),
+				      readFocusAxis(data, "focus_top_pct", "focus_bottom_pct", "focus_height")});
 	}
 	if (obs_data_has_user_value(data, "show_cursor_marker"))
 		showCursorMarker = obs_data_get_bool(data, "show_cursor_marker");
@@ -1015,7 +1025,6 @@ void ZoominatorController::saveSettings()
 	obs_data_set_string(data, "zoom_anchor", zoomAnchorModeToString(zoomAnchor).toUtf8().constData());
 	/* Kept so a downgrade to an older build still finds a setting it understands. */
 	obs_data_set_bool(data, "follow_mouse", zoomAnchor == ZoomAnchorMode::CursorFollow);
-	followMouseRuntimeEnabled = true;
 	obs_data_set_double(data, "follow_speed", followSpeed);
 	obs_data_set_bool(data, "center_cursor_until_edge", centerCursorUntilEdge);
 	obs_data_set_int(data, "edge_overflow_margin_pct", edgeOverflowMarginPct);
@@ -1025,11 +1034,21 @@ void ZoominatorController::saveSettings()
 	obs_data_set_bool(data, "portrait_cover", portraitCover);
 	obs_data_set_bool(data, "zoom_within_item_bounds", zoomWithinItemBounds);
 	obs_data_set_bool(data, "focus_auto_zoom", autoZoom);
-	obs_data_set_string(data, "focus_capture", focusCapture.toUtf8().constData());
-	obs_data_set_double(data, "focus_left_pct", focusZone.left());
-	obs_data_set_double(data, "focus_top_pct", focusZone.top());
-	obs_data_set_double(data, "focus_right_pct", focusZone.right());
-	obs_data_set_double(data, "focus_bottom_pct", focusZone.bottom());
+	obs_data_array_t *zones = obs_data_array_create();
+	for (const auto &zone : focusZones) {
+		obs_data_t *entry = obs_data_create();
+		obs_data_set_string(entry, "capture", zone.capture.toUtf8().constData());
+		obs_data_set_double(entry, "left", zone.horizontal.start);
+		obs_data_set_double(entry, "right", zone.horizontal.end);
+		obs_data_set_double(entry, "top", zone.vertical.start);
+		obs_data_set_double(entry, "bottom", zone.vertical.end);
+		obs_data_set_int(entry, "width", zone.horizontal.pixels);
+		obs_data_set_int(entry, "height", zone.vertical.pixels);
+		obs_data_array_push_back(zones, entry);
+		obs_data_release(entry);
+	}
+	obs_data_set_array(data, "focus_zones", zones);
+	obs_data_array_release(zones);
 	obs_data_set_bool(data, "show_cursor_marker", showCursorMarker);
 	obs_data_set_bool(data, "show_marker_when_not_zoomed", showMarkerWhenNotZoomed);
 	obs_data_set_bool(data, "marker_only_on_click", true);
@@ -2233,7 +2252,7 @@ void ZoominatorController::refreshFocusZones()
 	focusTimer.stop();
 	finishFocusZoom();
 #if defined(__linux__)
-	if (!shuttingDown && autoZoom && focusZone.isValid() && includedSources.contains(focusCapture))
+	if (!shuttingDown && autoZoom && !focusZones.empty() && !includedSources.isEmpty())
 		focusTimer.start();
 #endif
 }
@@ -2264,6 +2283,7 @@ void ZoominatorController::finishFocusZoom()
 {
 	focusCandidate = nullptr;
 	focusDwell.invalidate();
+	focusCandidateZone = -1;
 	if (!focusItem)
 		return;
 
@@ -2271,9 +2291,7 @@ void ZoominatorController::finishFocusZoom()
 	focusItem = nullptr;
 	focusScene = nullptr;
 	focusProgress = 0.0;
-	const bool followEnabled = followMouseRuntimeEnabled;
 	clearRecoveryActive();
-	followMouseRuntimeEnabled = followEnabled;
 }
 
 #if defined(__linux__)
@@ -2288,37 +2306,77 @@ void ZoominatorController::tickFocusZone()
 
 	OBSSourceAutoRelease currentScene = obs_frontend_get_current_scene();
 	obs_scene_t *scene = obs_scene_from_source(currentScene);
-	OBSSceneItem item = scene ? obs_scene_find_source(scene, focusCapture.toUtf8().constData()) : nullptr;
-	if (!item || !obs_sceneitem_visible(item) ||
-	    (focusItem && (focusItem.Get() != item.Get() || focusScene.Get() != currentScene.Get()))) {
+	if (!scene || (focusItem && (focusScene.Get() != currentScene.Get() ||
+				     obs_sceneitem_get_scene(focusItem) != scene ||
+				     !obs_sceneitem_visible(focusItem)))) {
 		finishFocusZoom();
 		return;
 	}
 
-	obs_source_t *source = obs_sceneitem_get_source(item);
-	const int w = (int)obs_source_get_width(source);
-	const int h = (int)obs_source_get_height(source);
-	const QSize captureSize(w, h);
-	if (focusItem && captureSize != focusCaptureSize) {
-		finishFocusZoom();
-		return;
-	}
-	const OrigState original = focusItem ? focusOriginal : readSceneItemTransform(item);
-	const obs_sceneitem_crop &base = original.crop;
-	int x = 0, y = 0;
-	const bool inside = w > 0 && h > 0 && pipewire_cursor_position(source, x, y) && x >= base.left &&
-			    y >= base.top && x < w - base.right && y < h - base.bottom &&
-			    x * 100.0 >= focusZone.left() * w && x * 100.0 < focusZone.right() * w &&
-			    y * 100.0 >= focusZone.top() * h && y * 100.0 < focusZone.bottom() * h;
+	struct Hover {
+		OBSSceneItem item;
+		OrigState original;
+		QSize size;
+		QPoint cursor;
+		int zone = -1;
+	} hover;
 
+	auto sample = [&](obs_sceneitem_t *item) {
+		obs_source_t *source = obs_sceneitem_get_source(item);
+		if (!source || !obs_sceneitem_visible(item))
+			return;
+		const QString name = QString::fromUtf8(obs_source_get_name(source));
+		if (!includedSources.contains(name))
+			return;
+
+		const QSize size((int)obs_source_get_width(source), (int)obs_source_get_height(source));
+		QPoint cursor;
+		if (size.isEmpty() || !pipewire_cursor_position(source, cursor.rx(), cursor.ry()))
+			return;
+
+		const OrigState original = focusItem ? focusOriginal : readSceneItemTransform(item);
+		const auto &crop = original.crop;
+		if (cursor.x() < crop.left || cursor.x() >= size.width() - crop.right ||
+		    cursor.y() < crop.top || cursor.y() >= size.height() - crop.bottom)
+			return;
+
+		const size_t start = focusItem ? (size_t)focusActiveZone : 0;
+		const size_t end = focusItem ? start + 1 : focusZones.size();
+		for (size_t i = start; i < end; ++i) {
+			const auto &zone = focusZones[i];
+			if (!zone.valid() || !zone.appliesTo(name))
+				continue;
+			const QRectF rect = zone.rect(size);
+			if (cursor.x() >= rect.left() && cursor.x() < rect.right() &&
+			    cursor.y() >= rect.top() && cursor.y() < rect.bottom()) {
+				hover = {item, original, size, cursor, (int)i};
+				break;
+			}
+		}
+	};
+
+	if (focusItem) {
+		sample(focusItem);
+	} else {
+		// Enumeration is bottom to top. The topmost eligible capture wins.
+		obs_scene_enum_items(
+			scene,
+			[](obs_scene_t *, obs_sceneitem_t *item, void *data) {
+				(*static_cast<decltype(sample) *>(data))(item);
+				return true;
+			},
+			&sample);
+	}
+
+	const bool inside = hover.zone >= 0;
 	if (!focusItem) {
 		if (!inside) {
-			focusCandidate = nullptr;
-			focusDwell.invalidate();
+			finishFocusZoom();
 			return;
 		}
-		if (focusCandidate.Get() != item.Get()) {
-			focusCandidate = item;
+		if (focusCandidate.Get() != hover.item.Get() || focusCandidateZone != hover.zone) {
+			focusCandidate = hover.item;
+			focusCandidateZone = hover.zone;
 			focusDwell.start();
 			return;
 		}
@@ -2326,34 +2384,65 @@ void ZoominatorController::tickFocusZone()
 		if (focusDwell.elapsed() < kFocusDwellMs)
 			return;
 
-		focusItem = item;
+		focusItem = hover.item;
 		focusScene = currentScene.Get();
-		focusOriginal = original;
-		focusLastCrop = base;
-		focusCaptureSize = captureSize;
-		const QString key = sceneItemKey(item);
+		focusOriginal = hover.original;
+		focusLastCrop = focusOriginal.crop;
+		focusCaptureSize = hover.size;
+		focusActiveZone = hover.zone;
+		focusCenter = focusZones[(size_t)hover.zone].rect(hover.size).center();
+		focusLastCursor = hover.cursor;
+		focusIdleMs = 0;
+		const QString key = sceneItemKey(focusItem);
 		if (!key.isEmpty())
-			recoveryTransforms.insert(key, original);
-		const bool followEnabled = followMouseRuntimeEnabled;
+			recoveryTransforms.insert(key, focusOriginal);
 		markRecoveryActive();
-		followMouseRuntimeEnabled = followEnabled;
 		focusFrame.start();
 		return;
 	}
 
-	const auto duration = std::max(1, inside ? animInMs : animOutMs);
-	const double step = std::min<qint64>(focusFrame.restart(), 50) / (double)duration;
+	obs_source_t *source = obs_sceneitem_get_source(focusItem);
+	const int w = (int)obs_source_get_width(source);
+	const int h = (int)obs_source_get_height(source);
+	if (QSize(w, h) != focusCaptureSize) {
+		finishFocusZoom();
+		return;
+	}
+
+	const auto &original = focusOriginal;
+	const auto &base = original.crop;
+	const qint64 elapsed = std::min<qint64>(focusFrame.restart(), 50);
+	const int duration = std::max(1, inside ? animInMs : animOutMs);
+	const double step = (double)elapsed / duration;
 	focusProgress = clampd(focusProgress + (inside ? step : -step), 0.0, 1.0);
 	if (!inside && focusProgress <= 0.0) {
 		finishFocusZoom();
 		return;
 	}
 
+	if (inside) {
+		focusIdleMs = hover.cursor == focusLastCursor ? focusIdleMs + elapsed : 0;
+		focusLastCursor = hover.cursor;
+	}
+
+	if (inside && zoomAnchor == ZoomAnchorMode::CursorFollow && followMouseRuntimeEnabled &&
+	    (mouseIdleTimeoutMs == 0 || focusIdleMs < mouseIdleTimeoutMs)) {
+		QPointF goal = hover.cursor;
+		if (followEdgeZonePct > 0) {
+			const double zoneRatio = followEdgeZonePct / 100.0;
+			goal.setX(zoominator::edge_zone_center(focusCenter.x(), goal.x(),
+							       (w - base.left - base.right) / zoomFactor, zoneRatio));
+			goal.setY(zoominator::edge_zone_center(focusCenter.y(), goal.y(),
+							       (h - base.top - base.bottom) / zoomFactor, zoneRatio));
+		}
+		const double speed = 2.0 + 1.35 * clampd(followSpeed, 0.25, 30.0);
+		focusCenter += (goal - focusCenter) * (1.0 - std::exp(-speed * elapsed / 1000.0));
+	}
+
 	const double zoom = 1.0 + (zoomFactor - 1.0) * smoothstep(focusProgress);
-	const QPointF center = focusZone.center();
 	zoominator::ItemCrop crop;
 	if (!zoominator::box_zoom_crop(w, h, {base.left, base.top, base.right, base.bottom}, zoom,
-				      center.x() * w / 100.0, center.y() * h / 100.0, crop))
+				      focusCenter.x(), focusCenter.y(), crop))
 		return;
 	if (crop.l == focusLastCrop.left && crop.t == focusLastCrop.top && crop.r == focusLastCrop.right &&
 	    crop.b == focusLastCrop.bottom)
@@ -2364,7 +2453,7 @@ void ZoominatorController::tickFocusZone()
 	scale.x *= (float)(w - base.left - base.right) / (float)(w - crop.l - crop.r);
 	scale.y *= (float)(h - base.top - base.bottom) / (float)(h - crop.t - crop.b);
 	focusLastCrop = {crop.l, crop.t, crop.r, crop.b};
-	set_focus_crop_and_scale(scene, item, focusLastCrop, scale);
+	set_focus_crop_and_scale(scene, focusItem, focusLastCrop, scale);
 }
 #endif
 

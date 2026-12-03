@@ -4,6 +4,7 @@
 
 #include <QDialog>
 
+class FocusZonesWidget;
 class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
@@ -103,12 +104,9 @@ private:
 	QCheckBox *chkDebug = nullptr;
 
 	QListWidget *lstSources = nullptr;
-	QCheckBox *chkAutoZoom = nullptr;
-	QComboBox *cmbFocusCapture = nullptr;
-	QDoubleSpinBox *spFocusLeft = nullptr;
-	QDoubleSpinBox *spFocusTop = nullptr;
-	QDoubleSpinBox *spFocusRight = nullptr;
-	QDoubleSpinBox *spFocusBottom = nullptr;
+#if defined(__linux__)
+	FocusZonesWidget *focusZonesWidget = nullptr;
+#endif
 
 	QLabel *lblStatus = nullptr;
 	QPushButton *btnRefresh = nullptr;
