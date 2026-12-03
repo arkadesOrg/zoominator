@@ -543,39 +543,7 @@ void ZoominatorDialog::buildUi()
 		zoomRow->addWidget(mkField(T("Dialog.AnimateIn"), spIn), 1);
 		zoomRow->addWidget(mkField(T("Dialog.AnimateOut"), spOut), 1);
 		lay->addLayout(zoomRow);
-		if (offerPortal) {
-			spPenPressureBoost = new QSpinBox(page);
-			spPenPressureBoost->setRange(0, 100);
-			spPenPressureBoost->setSingleStep(5);
-			spPenPressureBoost->setSuffix(T("Unit.Percent"));
-			spPenPressureBoost->setSpecialValueText(T("Dialog.PenPressureBoost.Off"));
-			spPenPressureBoost->setToolTip(T("Dialog.PenPressureBoost.Help"));
-			chkPenAnimationDuration = new QCheckBox(T("Dialog.PenPressureBoost.AnimationDuration"), page);
-			chkPenAnimationDuration->setToolTip(T("Dialog.PenPressureBoost.AnimationDuration.Help"));
-			chkPenSmoothingSpeed = new QCheckBox(T("Dialog.PenPressureBoost.SmoothingSpeed"), page);
-			chkPenSmoothingSpeed->setToolTip(T("Dialog.PenPressureBoost.SmoothingSpeed.Help"));
-			chkPenCursorHalo = new QCheckBox(T("Dialog.PenPressureBoost.CursorHalo"), page);
-			chkPenCursorHalo->setToolTip(T("Dialog.PenPressureBoost.CursorHalo.Help"));
 
-			auto *penRow = new QHBoxLayout;
-			penRow->setSpacing(12);
-			penRow->addWidget(mkField(T("Dialog.PenPressureBoost"), spPenPressureBoost), 0, Qt::AlignTop);
-			auto *penOptions = new QVBoxLayout;
-			penOptions->addWidget(chkPenAnimationDuration);
-			penOptions->addWidget(chkPenSmoothingSpeed);
-			penOptions->addWidget(chkPenCursorHalo);
-			penRow->addLayout(penOptions);
-			penRow->addStretch();
-			lay->addLayout(penRow);
-
-			const auto syncPenOptions = [this](int boost) {
-				chkPenAnimationDuration->setEnabled(boost > 0);
-				chkPenSmoothingSpeed->setEnabled(boost > 0);
-				chkPenCursorHalo->setEnabled(boost > 0);
-			};
-			connect(spPenPressureBoost, &QSpinBox::valueChanged, this, syncPenOptions);
-			syncPenOptions(spPenPressureBoost->value());
-		}
 		lay->addSpacing(12);
 
 		auto *wheelZoomRow = new QHBoxLayout;
@@ -651,6 +619,38 @@ void ZoominatorDialog::buildUi()
 		connect(cmbZoomAnchor, &QComboBox::currentIndexChanged, this,
 			[syncFollowOnlyFields](int) { syncFollowOnlyFields(); });
 		syncFollowOnlyFields();
+
+		if (offerPortal) {
+			addSection(lay, T("Dialog.Section.PressureBoost"));
+			spPenPressureBoost = new QSpinBox(page);
+			spPenPressureBoost->setRange(0, 100);
+			spPenPressureBoost->setSingleStep(5);
+			spPenPressureBoost->setSuffix(T("Unit.Percent"));
+			spPenPressureBoost->setSpecialValueText(T("Dialog.PenPressureBoost.Off"));
+			spPenPressureBoost->setToolTip(T("Dialog.PenPressureBoost.Help"));
+			chkPenAnimationDuration = new QCheckBox(T("Dialog.PenPressureBoost.AnimationDuration"), page);
+			chkPenAnimationDuration->setToolTip(T("Dialog.PenPressureBoost.AnimationDuration.Help"));
+			chkPenSmoothingSpeed = new QCheckBox(T("Dialog.PenPressureBoost.SmoothingSpeed"), page);
+			chkPenSmoothingSpeed->setToolTip(T("Dialog.PenPressureBoost.SmoothingSpeed.Help"));
+			chkPenCursorHalo = new QCheckBox(T("Dialog.PenPressureBoost.CursorHalo"), page);
+			chkPenCursorHalo->setToolTip(T("Dialog.PenPressureBoost.CursorHalo.Help"));
+
+			auto *penRow = new QHBoxLayout;
+			penRow->setSpacing(12);
+			penRow->addWidget(mkField(T("Dialog.PenPressureBoost"), spPenPressureBoost), 0, Qt::AlignTop);
+			penRow->addWidget(chkPenAnimationDuration, 0, Qt::AlignBottom);
+			penRow->addWidget(chkPenSmoothingSpeed, 0, Qt::AlignBottom);
+			penRow->addWidget(chkPenCursorHalo, 0, Qt::AlignBottom);
+			penRow->addStretch();
+			lay->addLayout(penRow);
+
+			const auto syncPenOptions = [this](int boost) {
+				chkPenAnimationDuration->setEnabled(boost > 0);
+				chkPenSmoothingSpeed->setEnabled(boost > 0);
+			};
+			connect(spPenPressureBoost, &QSpinBox::valueChanged, this, syncPenOptions);
+			syncPenOptions(spPenPressureBoost->value());
+		}
 
 		addSection(lay, T("Dialog.Section.Canvas"));
 

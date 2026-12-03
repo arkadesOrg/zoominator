@@ -253,7 +253,7 @@ Button** under **Trigger** and click **Apply**. Include the capture under
 The default **X1** corresponds to the mouse's **Back** button. Hold is
 unavailable on Wayland while the Pointinator session is disconnected.
 
-**Advanced → Pen pressure boost** adjusts how much pressure adds to an active
+**Advanced → Pressure boost → Zoom boost** adjusts how much pressure adds to an active
 zoom, including focus-zone zoom. At the default 50%, full pressure raises a
 2× zoom to 2.5×. Lifting the pen eases back to 2×. Set the boost to **Off** to
 keep zoom independent of pressure.
@@ -263,6 +263,8 @@ presses and pen taps. The halo uses the visible PipeWire capture's cursor
 position. It works during Focus Zone and manual zoom. Enable **Show halo when
 not zoomed** for clicks at the regular view.
 
-The checkboxes next to **Pen pressure boost** optionally shorten the zoom
-animations, speed up zoom and pointer-follow smoothing, and enlarge and thicken
-the pen tap halo as pressure increases.
+**Affect animation duration** lengthens zoom-in and zoom-out. **Affect animation
+speed** slows zoom and pointer-follow smoothing as pressure increases.
+
+With **Affect cursor halo** enabled, any positive pen pressure makes the halo
+five times its normal diameter. With it disabled, pen pressure suppresses the halo.

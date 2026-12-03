@@ -1155,19 +1155,27 @@ double ZoominatorController::boostedZoomFactor(double baseZoom) const
 double ZoominatorController::penAnimationRate() const
 {
 	return penAffectsAnimationDuration.load(std::memory_order_relaxed)
-		       ? 1.0 + penZoomBoost.load(std::memory_order_relaxed)
+		       ? 1.0 / (1.0 + penZoomBoost.load(std::memory_order_relaxed))
 		       : 1.0;
 }
 
 double ZoominatorController::penSmoothingRate() const
 {
 	return penAffectsSmoothingSpeed.load(std::memory_order_relaxed)
-		       ? 1.0 + penZoomBoost.load(std::memory_order_relaxed)
+		       ? 1.0 / (1.0 + penZoomBoost.load(std::memory_order_relaxed))
 		       : 1.0;
 }
 
 void ZoominatorController::startZoomIn()
 {
+	if (!zoomActive.load(std::memory_order_acquire)) {
+		followHasPos = false;
+		lastCursorSampleValid = false;
+		lastCursorMovementMs = 0;
+		mouseTrackingIdle = false;
+		targetHasPos = false;
+	}
+
 	finishFocusZoom();
 	requestRecoveryRestore();
 	lastTickMs = 0;
@@ -1199,7 +1207,7 @@ void ZoominatorController::resetState(bool keepMarkerFlash)
 	zoomActive.store(false, std::memory_order_release);
 	tickingWanted.store(false, std::memory_order_release);
 	pendingFinish.store(false, std::memory_order_release);
-	animT = 0.0;
+	zoomAnimation = {};
 	renderedZoomFactor = 1.0;
 	animDir.store(0, std::memory_order_relaxed);
 	followHasPos = false;
@@ -2395,7 +2403,7 @@ void ZoominatorController::finishFocusZoom()
 	focusItem = nullptr;
 	focusItemScene = nullptr;
 	focusScene = nullptr;
-	focusProgress = 0.0;
+	focusAnimation = {};
 	clearZoomRecovery();
 }
 
@@ -2523,10 +2531,10 @@ void ZoominatorController::tickFocusZone()
 	const auto &original = focusOriginal;
 	const auto &base = original.crop;
 	const qint64 elapsed = std::min<qint64>(focusFrame.restart(), 50);
-	const int duration = std::max(1, inside ? animInMs : animOutMs);
-	const double step = elapsed * penAnimationRate() / duration;
-	focusProgress = clampd(focusProgress + (inside ? step : -step), 0.0, 1.0);
-	if (!inside && focusProgress <= 0.0) {
+	const double seconds = elapsed / 1000.0;
+	const double duration = (inside ? animInMs : animOutMs) / 1000.0;
+	focusAnimation.advance(inside, seconds, duration, penAnimationRate());
+	if (!inside && focusAnimation.finished()) {
 		finishFocusZoom();
 		return;
 	}
@@ -2541,21 +2549,24 @@ void ZoominatorController::tickFocusZone()
 			focusRenderedZoomFactor = target;
 	}
 
+	const double zoom = 1.0 + (focusRenderedZoomFactor - 1.0) * focusAnimation.value();
 	if (inside && zoomAnchor == ZoomAnchorMode::CursorFollow && followMouseRuntimeEnabled &&
 	    (mouseIdleTimeoutMs == 0 || focusIdleMs < mouseIdleTimeoutMs)) {
 		QPointF goal = hover.cursor;
+		const double viewWidth = (w - base.left - base.right) / focusRenderedZoomFactor;
+		const double viewHeight = (h - base.top - base.bottom) / focusRenderedZoomFactor;
 		if (followEdgeZonePct > 0) {
 			const double zoneRatio = followEdgeZonePct / 100.0;
-			goal.setX(zoominator::edge_zone_center(focusCenter.x(), goal.x(),
-							       (w - base.left - base.right) / focusRenderedZoomFactor, zoneRatio));
-			goal.setY(zoominator::edge_zone_center(focusCenter.y(), goal.y(),
-							       (h - base.top - base.bottom) / focusRenderedZoomFactor, zoneRatio));
+			goal.setX(zoominator::edge_zone_center(focusCenter.x(), goal.x(), viewWidth, zoneRatio));
+			goal.setY(zoominator::edge_zone_center(focusCenter.y(), goal.y(), viewHeight, zoneRatio));
 		}
-		const double speed = 2.0 + 1.35 * clampd(followSpeed, 0.25, 30.0);
-		focusCenter += (goal - focusCenter) * (1.0 - std::exp(-speed * penSmoothingRate() * elapsed / 1000.0));
+		const auto delta = goal - focusCenter;
+		const double speed = 1.0 + 0.65 * clampd(followSpeed, 0.25, 30.0);
+		const double step = zoominator::cursor_follow_step(delta.x(), delta.y(), viewWidth, viewHeight, speed,
+								 seconds * penSmoothingRate());
+		focusCenter += delta * step;
 	}
 
-	const double zoom = 1.0 + (focusRenderedZoomFactor - 1.0) * smoothstep(focusProgress);
 	zoominator::ItemCrop crop;
 	if (!zoominator::box_zoom_crop(w, h, {base.left, base.top, base.right, base.bottom}, zoom,
 				      focusCenter.x(), focusCenter.y(), crop))
@@ -2918,7 +2929,7 @@ bool ZoominatorController::captureMarkerClickPosition()
 	return true;
 }
 
-void ZoominatorController::flashMarker(obs_source_t *scene, float x, float y, bool fromPen)
+void ZoominatorController::flashMarker(obs_source_t *scene, float x, float y)
 {
 	if (!scene)
 		return;
@@ -2939,8 +2950,10 @@ void ZoominatorController::flashMarker(obs_source_t *scene, float x, float y, bo
 		markerClickFlashFadeOutEndMs = markerClickFlashHoldUntilMs + kMarkerFadeOutMs;
 	}
 	markerClickScene = OBSGetWeakRef(scene);
-	markerClickFromPen = fromPen;
-	markerClickScale = fromPen ? (float)(1.0 + penZoomBoost.load(std::memory_order_relaxed)) : 1.0f;
+	markerClickHasPenPressure = false;
+#if defined(__linux__)
+	markerClickHasPenPressure = pointinatorPenDown && pointinatorPenPressure > 0;
+#endif
 	ensureTicking(true);
 }
 
@@ -2949,8 +2962,7 @@ void ZoominatorController::clearMarkerFlash()
 	if (auto source = OBSGetStrongRef(markerClickScene))
 		hideMarkerInScene(obs_scene_from_source(source));
 	markerClickScene = nullptr;
-	markerClickFromPen = false;
-	markerClickScale = 1.0f;
+	markerClickHasPenPressure = false;
 	std::lock_guard<std::mutex> lock(inputMutex);
 	markerClickHasPos = false;
 	markerClickFlashStartMs = 0;
@@ -2966,7 +2978,8 @@ bool ZoominatorController::isMarkerFlashActive(qint64 nowMs) const
 
 int ZoominatorController::currentMarkerOpacity(qint64 nowMs)
 {
-	if (!showCursorMarker || !markerOnlyOnClick || !markerClickHasPos)
+	if (!showCursorMarker || !markerOnlyOnClick || !markerClickHasPos ||
+	    (markerClickHasPenPressure && !penAffectsCursorHalo))
 		return 0;
 
 	static constexpr qint64 kMarkerFadeInMs = 110;
@@ -3010,8 +3023,8 @@ void ZoominatorController::updateMarkerPosition(obs_scene_t *scene, double x, do
 		return;
 
 	normalize_marker_scene_item(item);
-	if (penAffectsCursorHalo && penPressureBoostPct > 0 && markerClickFromPen) {
-		const vec2 scale{markerClickScale, markerClickScale};
+	if (penAffectsCursorHalo && markerClickHasPenPressure) {
+		const vec2 scale{5.0f, 5.0f};
 		obs_sceneitem_set_scale(item, &scale);
 	}
 
@@ -3247,7 +3260,8 @@ void ZoominatorController::applyZoomToScene(double t)
 		return item && std::find(liveItems.begin(), liveItems.end(), item) != liveItems.end();
 	};
 
-	const double tt = smoothstep(clampd(t, 0.0, 1.0));
+	const double tt = t;
+	const double centering = tt * tt;
 	const double zTarget = (renderedZoomFactor <= 1.0) ? 1.0 : renderedZoomFactor;
 	const double z = 1.0 + (zTarget - 1.0) * tt;
 
@@ -3311,21 +3325,16 @@ void ZoominatorController::applyZoomToScene(double t)
 
 			const double dx = goalX - (double)followX;
 			const double dy = goalY - (double)followY;
-			const double dist = std::sqrt(dx * dx + dy * dy);
-
-			const double effectiveSpeed = clampd(followSpeed, 0.25, 30.0);
-			if (dist > 0.01) {
-				const double response =
-					1.0 - std::exp(-(2.0 + effectiveSpeed * 1.35) * penSmoothingRate() * tickDeltaSeconds);
-				const double step = clampd(response, 0.01, 0.92);
-				followX = (float)((double)followX + dx * step);
-				followY = (float)((double)followY + dy * step);
-			}
+			const double speed = 1.0 + 0.65 * clampd(followSpeed, 0.25, 30.0);
+			const double step = zoominator::cursor_follow_step(dx, dy, cw / z, ch / z, speed,
+									  tickDeltaSeconds * penSmoothingRate());
+			followX += (float)(dx * step);
+			followY += (float)(dy * step);
 			fx = followX;
 			fy = followY;
 			if (allowOverflow) {
-				anchorX = (float)((double)followX + ((double)centerX - (double)followX) * tt);
-				anchorY = (float)((double)followY + ((double)centerY - (double)followY) * tt);
+				anchorX = (float)((double)followX + ((double)centerX - (double)followX) * centering);
+				anchorY = (float)((double)followY + ((double)centerY - (double)followY) * centering);
 			} else {
 				/* Scale around the tracked pointer itself. Anchoring at the canvas
 				 * centre makes the first zoom frame pull content sideways before
@@ -3338,8 +3347,8 @@ void ZoominatorController::applyZoomToScene(double t)
 			fx = followX;
 			fy = followY;
 			if (allowOverflow) {
-				anchorX = (float)((double)followX + ((double)centerX - (double)followX) * tt);
-				anchorY = (float)((double)followY + ((double)centerY - (double)followY) * tt);
+				anchorX = (float)((double)followX + ((double)centerX - (double)followX) * centering);
+				anchorY = (float)((double)followY + ((double)centerY - (double)followY) * centering);
 			} else {
 				anchorX = followX;
 				anchorY = followY;
@@ -3371,8 +3380,8 @@ void ZoominatorController::applyZoomToScene(double t)
 		fx = targetX;
 		fy = targetY;
 		if (allowOverflow && zoomAnchor == ZoomAnchorMode::CursorStatic) {
-			anchorX = (float)((double)targetX + ((double)centerX - (double)targetX) * tt);
-			anchorY = (float)((double)targetY + ((double)centerY - (double)targetY) * tt);
+			anchorX = (float)((double)targetX + ((double)centerX - (double)targetX) * centering);
+			anchorY = (float)((double)targetY + ((double)centerY - (double)targetY) * centering);
 		} else {
 			anchorX = (float)centerX;
 			anchorY = (float)centerY;
@@ -3431,7 +3440,7 @@ void ZoominatorController::applyZoomToScene(double t)
 
 	const qint64 nowApplyMs = nowMs;
 	const bool steadyFollow = zoomAnchor == ZoomAnchorMode::CursorFollow && followMouseRuntimeEnabled &&
-				  !mouseTrackingIdle && animDir.load(std::memory_order_relaxed) == 0 && animT >= 0.999;
+				  !mouseTrackingIdle && animDir.load(std::memory_order_relaxed) == 0 && tt >= 0.999;
 	if (steadyFollow) {
 		const float dx = fx - lastFollowAnchorX;
 		const float dy = fy - lastFollowAnchorY;
@@ -3592,14 +3601,7 @@ void ZoominatorController::followEdgeZoneGoal(double cursorX, double cursorY, do
 	} else if (zoom != edgeZoneZoom) {
 		/* The zoom level moved (wheel zoom, or the ramp at the start of a
 		 * zoom): keep zooming about the cursor, as follow does without a zone.
-		 * The eased position is carried along with its goal so the view does
-		 * not trail behind the zoom. */
-		double viewX = focalIsCenter ? (double)followX : focal_to_view_center(followX, canvasW, edgeZoneZoom);
-		double viewY = focalIsCenter ? (double)followY : focal_to_view_center(followY, canvasH, edgeZoneZoom);
-		viewX = edge_zone_rezoom(viewX, cursorX, edgeZoneZoom, zoom);
-		viewY = edge_zone_rezoom(viewY, cursorY, edgeZoneZoom, zoom);
-		followX = (float)(focalIsCenter ? viewX : view_center_to_focal(viewX, canvasW, zoom));
-		followY = (float)(focalIsCenter ? viewY : view_center_to_focal(viewY, canvasH, zoom));
+		 * Ease toward the updated goal at the same rate as pointer motion. */
 		edgeZoneX = edge_zone_rezoom(edgeZoneX, cursorX, edgeZoneZoom, zoom);
 		edgeZoneY = edge_zone_rezoom(edgeZoneY, cursorY, edgeZoneZoom, zoom);
 		edgeZoneZoom = zoom;
@@ -3733,8 +3735,11 @@ void ZoominatorController::onTick()
 	if (!zoomTickWanted) {
 		if (markerClickHasPos) {
 			const int opacity = currentMarkerOpacity(nowMs);
+			auto *scene = obs_scene_from_source(currentScene);
 			if (opacity > 0)
-				updateMarkerPosition(obs_scene_from_source(currentScene), markerClickX, markerClickY, opacity);
+				updateMarkerPosition(scene, markerClickX, markerClickY, opacity);
+			else
+				hideMarkerInScene(scene);
 		} else {
 			ensureTicking(false);
 		}
@@ -3867,20 +3872,19 @@ void ZoominatorController::videoTick(double seconds)
 		if (std::fabs(target - renderedZoomFactor) < 0.0001)
 			renderedZoomFactor = target;
 	}
-	const int dur = (dir >= 0) ? animInMs : animOutMs;
-	animT += (double)dir * (tickDeltaSeconds * 1000.0 * penAnimationRate()) / std::max(1, dur);
-
-	if (animT >= 1.0) {
-		animT = 1.0;
-		animDir.store(0, std::memory_order_relaxed);
+	bool settled = dir == 0;
+	if (dir != 0) {
+		const bool zoomIn = dir > 0;
+		const double duration = (zoomIn ? animInMs : animOutMs) / 1000.0;
+		zoomAnimation.advance(zoomIn, tickDeltaSeconds, duration, penAnimationRate());
+		if (zoomAnimation.finished()) {
+			int expected = dir;
+			settled = animDir.compare_exchange_strong(expected, 0, std::memory_order_relaxed);
+		}
 	}
-	if (animT <= 0.0) {
-		animT = 0.0;
-		animDir.store(0, std::memory_order_relaxed);
+
+	if (settled && zoomAnimation.value() <= 0.0) {
 		targetHasPos = false;
-	}
-
-	if (animT == 0.0 && animDir.load(std::memory_order_relaxed) == 0) {
 		/* Stop touching shared state here, then let the main thread do the
 		 * restore, the settings write and the reset. */
 		zoomActive.store(false, std::memory_order_release);
@@ -3888,7 +3892,7 @@ void ZoominatorController::videoTick(double seconds)
 		return;
 	}
 
-	applyZoomToScene(animT);
+	applyZoomToScene(zoomAnimation.value());
 }
 
 void ZoominatorController::finishZoomOnMainThread()
@@ -4615,11 +4619,6 @@ void ZoominatorController::toggleZoom()
 		return;
 	}
 
-	followHasPos = false;
-	lastCursorSampleValid = false;
-	lastCursorMovementMs = 0;
-	mouseTrackingIdle = false;
-	targetHasPos = false;
 	startZoomIn();
 }
 
@@ -4642,11 +4641,6 @@ void ZoominatorController::onTriggerDown()
 void ZoominatorController::beginHoldZoom()
 {
 	zoomPressed = true;
-	followHasPos = false;
-	lastCursorSampleValid = false;
-	lastCursorMovementMs = 0;
-	mouseTrackingIdle = false;
-	targetHasPos = false;
 	startZoomIn();
 }
 
@@ -5194,9 +5188,11 @@ void ZoominatorController::processPointinatorFrame(const PointinatorFrame &frame
 			pointinatorPenDown = *frame.tipDown;
 		if (frame.pressure.has_value())
 			pointinatorPenPressure = *frame.pressure;
+		else if (penPressed || !pointinatorPenDown)
+			pointinatorPenPressure = 0;
 		updatePenZoomBoost();
 		if (penPressed)
-			flashPointinatorMarker(true);
+			flashPointinatorMarker();
 		return;
 	}
 	if (!frame.button)
@@ -5218,10 +5214,10 @@ void ZoominatorController::processPointinatorFrame(const PointinatorFrame &frame
 		logi(debug, "[Zoominator] Pointinator: hold started.");
 		beginHoldZoom();
 	}
-	flashPointinatorMarker(false);
+	flashPointinatorMarker();
 }
 
-void ZoominatorController::flashPointinatorMarker(bool fromPen)
+void ZoominatorController::flashPointinatorMarker()
 {
 	if (!showCursorMarker || !markerOnlyOnClick)
 		return;
@@ -5235,13 +5231,13 @@ void ZoominatorController::flashPointinatorMarker(bool fromPen)
 		int x = 0, y = 0;
 		float mx = 0.0f, my = 0.0f;
 		if (mapPipeWireCursor(scene, x, y, mx, my))
-			flashMarker(sceneSource, mx, my, fromPen);
+			flashMarker(sceneSource, mx, my);
 	} else {
 		if (!showMarkerWhenNotZoomed && (!focusItem || focusScene.Get() != sceneSource.Get()))
 			return;
 		vec3 point{};
 		if (map_visible_pipewire_cursor(scene, point))
-			flashMarker(sceneSource, point.x, point.y, fromPen);
+			flashMarker(sceneSource, point.x, point.y);
 	}
 }
 
@@ -5250,9 +5246,9 @@ void ZoominatorController::updatePenZoomBoost()
 	const double pressure = pointinatorPenDown ? pointinatorPenPressure / 65535.0 : 0.0;
 	const double boost = pressure * penPressureBoostPct / 100.0;
 	penZoomBoost.store(boost, std::memory_order_relaxed);
-	// Keep the last contact size through the fade after lifting the pen.
-	if (pointinatorPenDown && markerClickFromPen)
-		markerClickScale = (float)(1.0 + boost);
+	// Pressure can arrive after tip down. Keep the pressure treatment through the fade.
+	if (pointinatorPenDown && pointinatorPenPressure > 0 && markerClickHasPos)
+		markerClickHasPenPressure = true;
 }
 
 void ZoominatorController::releasePointinatorHold()
