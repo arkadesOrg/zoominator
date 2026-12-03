@@ -21,8 +21,8 @@ public:
 
 	void setCaptures(const QStringList &names);
 	void load(bool enabled, const std::vector<zoominator::FocusZone> &zones, int row, const QString &capture);
-	int selectedRow() const;
-	QString previewSource() const;
+	int selectedZoneIndex() const;
+	QString editingCapture() const;
 	bool autoZoomEnabled() const;
 	const std::vector<zoominator::FocusZone> &zones() const { return focusZones; }
 	void stopPreview();
@@ -35,16 +35,18 @@ private:
 		QSpinBox *pixels;
 	};
 
+	void refreshCaptures(const QString &preferred);
+	void scopeSharedZones(const QStringList &targets);
 	void refreshList(int row);
 	void loadRow(int row);
 	zoominator::FocusZone *editedZone();
 	void refreshPreview();
 
 	QCheckBox *enabled = nullptr;
-	QComboBox *previewCapture = nullptr;
-	QComboBox *zoneCapture = nullptr;
+	QComboBox *captureSelector = nullptr;
 	QListWidget *list = nullptr;
 	QWidget *editor = nullptr;
+	QPushButton *add = nullptr;
 	QPushButton *remove = nullptr;
 	QPushButton *moveUp = nullptr;
 	QPushButton *moveDown = nullptr;
@@ -54,4 +56,5 @@ private:
 	bool loading = false;
 	QStringList knownCaptures;
 	std::vector<zoominator::FocusZone> focusZones;
+	std::vector<size_t> visibleZones;
 };

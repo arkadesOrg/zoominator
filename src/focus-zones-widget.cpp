@@ -32,16 +32,6 @@ QString focus_text(const char *key)
 	return QString::fromUtf8(obs_module_text(key));
 }
 
-void select_capture(QComboBox *box, const QString &name)
-{
-	int index = box->findData(name);
-	if (index < 0 && !name.isEmpty()) {
-		box->addItem(focus_text("Dialog.Focus.MissingCapture").arg(name), name);
-		index = box->count() - 1;
-	}
-	box->setCurrentIndex(std::max(0, index));
-}
-
 // Scroll the settings page without changing whichever field the pointer crosses.
 template<typename Widget> class FocusEditor final : public Widget {
 public:
@@ -352,13 +342,13 @@ FocusZonesWidget::FocusZonesWidget(QWidget *parent) : QWidget(parent)
 
 	auto *toolbar = new QHBoxLayout;
 	enabled = new QCheckBox(focus_text("Dialog.Focus.AutoZoom"), this);
-	previewCapture = new QComboBox(this);
-	auto *previewLabel = new QLabel(focus_text("Dialog.Focus.PreviewCapture"), this);
-	previewLabel->setBuddy(previewCapture);
+	captureSelector = new FocusEditor<QComboBox>(this);
+	auto *captureLabel = new QLabel(focus_text("Dialog.Focus.EditCapture"), this);
+	captureLabel->setBuddy(captureSelector);
 	toolbar->addWidget(enabled);
 	toolbar->addStretch();
-	toolbar->addWidget(previewLabel);
-	toolbar->addWidget(previewCapture, 1);
+	toolbar->addWidget(captureLabel);
+	toolbar->addWidget(captureSelector, 1);
 	layout->addLayout(toolbar);
 
 	auto *body = new QHBoxLayout;
@@ -378,7 +368,7 @@ FocusZonesWidget::FocusZonesWidget(QWidget *parent) : QWidget(parent)
 	side->addWidget(list, 1);
 
 	auto *actions = new QHBoxLayout;
-	auto *add = new QPushButton(focus_text("Dialog.Focus.Add"), this);
+	add = new QPushButton(focus_text("Dialog.Focus.Add"), this);
 	remove = new QPushButton(focus_text("Dialog.Focus.Remove"), this);
 	moveUp = new QPushButton(QStringLiteral("↑"), this);
 	moveDown = new QPushButton(QStringLiteral("↓"), this);
@@ -395,11 +385,6 @@ FocusZonesWidget::FocusZonesWidget(QWidget *parent) : QWidget(parent)
 	editor = new QWidget(this);
 	auto *fields = new QGridLayout(editor);
 	fields->setContentsMargins(0, 0, 0, 0);
-	zoneCapture = new FocusEditor<QComboBox>(editor);
-	auto *assignment = new QLabel(focus_text("Dialog.Focus.Assignment"), editor);
-	assignment->setBuddy(zoneCapture);
-	fields->addWidget(assignment, 0, 0);
-	fields->addWidget(zoneCapture, 0, 1, 1, 2);
 
 	auto makeAxis = [&](int row, const char *dimension, const char *first, const char *second,
 			    zoominator::FocusAxis zoominator::FocusZone::*axis) {
@@ -442,9 +427,9 @@ FocusZonesWidget::FocusZonesWidget(QWidget *parent) : QWidget(parent)
 		});
 		return AxisControls{start, end, pixels};
 	};
-	horizontal = makeAxis(1, "Dialog.Focus.Width", "Dialog.Focus.Left", "Dialog.Focus.Right",
+	horizontal = makeAxis(0, "Dialog.Focus.Width", "Dialog.Focus.Left", "Dialog.Focus.Right",
 			      &zoominator::FocusZone::horizontal);
-	vertical = makeAxis(4, "Dialog.Focus.Height", "Dialog.Focus.Top", "Dialog.Focus.Bottom",
+	vertical = makeAxis(3, "Dialog.Focus.Height", "Dialog.Focus.Top", "Dialog.Focus.Bottom",
 			    &zoominator::FocusZone::vertical);
 	side->addWidget(editor);
 
@@ -455,69 +440,104 @@ FocusZonesWidget::FocusZonesWidget(QWidget *parent) : QWidget(parent)
 	layout->addLayout(body, 1);
 
 	connect(list, &QListWidget::currentRowChanged, this, [this](int row) { loadRow(row); });
-	connect(previewCapture, &QComboBox::currentIndexChanged, this, [this]() { refreshPreview(); });
-	connect(zoneCapture, &QComboBox::currentIndexChanged, this, [this]() {
-		if (auto *zone = editedZone()) {
-			zone->capture = zoneCapture->currentData().toString();
-			refreshPreview();
-		}
+	connect(captureSelector, &QComboBox::currentIndexChanged, this, [this]() {
+		commitEdits();
+		refreshList(0);
 	});
 	connect(add, &QPushButton::clicked, this, [this]() {
-		focusZones.emplace_back();
-		refreshList((int)focusZones.size() - 1);
+		const QString capture = editingCapture();
+		if (capture.isEmpty())
+			return;
+		commitEdits();
+		focusZones.push_back({capture, {}, {}});
+		refreshList((int)visibleZones.size());
 	});
 	connect(remove, &QPushButton::clicked, this, [this]() {
 		const int row = list->currentRow();
-		focusZones.erase(focusZones.begin() + row);
-		refreshList(std::min(row, (int)focusZones.size() - 1));
+		if (row < 0)
+			return;
+		focusZones.erase(focusZones.begin() + visibleZones[(size_t)row]);
+		refreshList(row);
 	});
 
 	auto move = [this](int offset) {
 		const int from = list->currentRow();
 		const int to = from + offset;
-		std::swap(focusZones[(size_t)from], focusZones[(size_t)to]);
+		if (from < 0 || to < 0 || (size_t)to >= visibleZones.size())
+			return;
+		commitEdits();
+		std::swap(focusZones[visibleZones[(size_t)from]], focusZones[visibleZones[(size_t)to]]);
 		refreshList(to);
 	};
 	connect(moveUp, &QPushButton::clicked, this, [move]() { move(-1); });
 	connect(moveDown, &QPushButton::clicked, this, [move]() { move(1); });
 
 	preview->rectangleDrawn = [this](const QRectF &rect, const QSize &size) {
-		const int row = list->currentRow();
-		if (row < 0)
-			return;
-		auto &zone = focusZones[(size_t)row];
-		zone.horizontal.setFromSpan(rect.x(), rect.width(), size.width());
-		zone.vertical.setFromSpan(rect.y(), rect.height(), size.height());
-		loadRow(row);
+		if (auto *zone = editedZone()) {
+			zone->horizontal.setFromSpan(rect.x(), rect.width(), size.width());
+			zone->vertical.setFromSpan(rect.y(), rect.height(), size.height());
+			loadRow(list->currentRow());
+		}
 	};
 
 	setCaptures({});
-	refreshList(-1);
 }
 
 void FocusZonesWidget::setCaptures(const QStringList &names)
 {
-	if (previewCapture->count() > 0 && names == knownCaptures) {
+	if (captureSelector->count() > 0 && names == knownCaptures) {
 		refreshPreview();
 		return;
 	}
-	knownCaptures = names;
-	const QString current = previewCapture->currentData().toString();
+	const QString previous = editingCapture();
 	const int row = list->currentRow();
-	const QSignalBlocker blockPreview(previewCapture);
-	const QSignalBlocker blockAssignment(zoneCapture);
-	previewCapture->clear();
-	zoneCapture->clear();
-	previewCapture->addItem(focus_text("Dialog.Focus.SelectCapture"), QString());
-	zoneCapture->addItem(focus_text("Dialog.Focus.AnyCapture"), QString());
-	for (const QString &name : names) {
-		previewCapture->addItem(name, name);
-		zoneCapture->addItem(name, name);
+	knownCaptures = names;
+	refreshCaptures(previous);
+	if (previous == editingCapture() && !previous.isEmpty()) {
+		refreshPreview();
+		return;
 	}
-	select_capture(previewCapture, current.isEmpty() ? names.value(0) : current);
-	if (row >= 0)
-		select_capture(zoneCapture, focusZones[(size_t)row].capture);
-	refreshPreview();
+	refreshList(row < 0 ? 0 : row);
+}
+
+void FocusZonesWidget::refreshCaptures(const QString &preferred)
+{
+	QStringList targets = knownCaptures;
+	for (const auto &zone : focusZones)
+		if (!zone.capture.isEmpty() && !targets.contains(zone.capture))
+			targets.append(zone.capture);
+	if (!preferred.isEmpty() && !targets.contains(preferred))
+		targets.append(preferred);
+	scopeSharedZones(targets);
+
+	const QSignalBlocker blocker(captureSelector);
+	captureSelector->clear();
+	if (targets.isEmpty())
+		captureSelector->addItem(focus_text("Dialog.Focus.SelectCapture"), QString());
+	for (const QString &name : targets) {
+		const QString label = knownCaptures.contains(name) ? name : focus_text("Dialog.Focus.MissingCapture").arg(name);
+		captureSelector->addItem(label, name);
+	}
+	captureSelector->setCurrentIndex(std::max(0, captureSelector->findData(preferred)));
+}
+
+void FocusZonesWidget::scopeSharedZones(const QStringList &targets)
+{
+	const auto isShared = [](const auto &zone) { return zone.capture.isEmpty(); };
+	if (targets.isEmpty() || std::none_of(focusZones.begin(), focusZones.end(), isShared))
+		return;
+
+	// Preserve the priority of older shared zones within each capture's list.
+	std::vector<zoominator::FocusZone> scoped;
+	for (const auto &zone : focusZones) {
+		if (isShared(zone)) {
+			for (const QString &target : targets)
+				scoped.push_back({target, zone.horizontal, zone.vertical});
+		} else {
+			scoped.push_back(zone);
+		}
+	}
+	focusZones = std::move(scoped);
 }
 
 void FocusZonesWidget::load(bool on, const std::vector<zoominator::FocusZone> &zones, int row,
@@ -525,23 +545,26 @@ void FocusZonesWidget::load(bool on, const std::vector<zoominator::FocusZone> &z
 {
 	enabled->setChecked(on);
 	focusZones = zones;
-	const int selected = zones.empty() ? -1 : std::clamp(row, 0, (int)zones.size() - 1);
-	const QString previewName = capture.isEmpty() && selected >= 0 ? zones[(size_t)selected].capture : capture;
-	if (!previewName.isEmpty()) {
-		const QSignalBlocker blockPreview(previewCapture);
-		select_capture(previewCapture, previewName);
-	}
-	refreshList(selected);
+	const int previousRow = zones.empty() ? 0 : std::clamp(row, 0, (int)zones.size() - 1);
+	QString target = capture;
+	if (target.isEmpty() && !zones.empty())
+		target = zones[(size_t)previousRow].capture;
+	refreshCaptures(target);
+	const QString current = editingCapture();
+	const int scopedRow = (int)std::count_if(zones.begin(), zones.begin() + previousRow,
+						 [&](const auto &zone) { return zone.appliesTo(current); });
+	refreshList(scopedRow);
 }
 
-int FocusZonesWidget::selectedRow() const
+int FocusZonesWidget::selectedZoneIndex() const
 {
-	return list->currentRow();
+	const int row = list->currentRow();
+	return row >= 0 ? (int)visibleZones[(size_t)row] : -1;
 }
 
-QString FocusZonesWidget::previewSource() const
+QString FocusZonesWidget::editingCapture() const
 {
-	return previewCapture->currentData().toString();
+	return captureSelector->currentData().toString();
 }
 
 bool FocusZonesWidget::autoZoomEnabled() const
@@ -557,11 +580,21 @@ void FocusZonesWidget::stopPreview()
 void FocusZonesWidget::refreshList(int row)
 {
 	const QSignalBlocker blockList(list);
+	const QString capture = editingCapture();
+	visibleZones.clear();
 	list->clear();
-	for (size_t i = 0; i < focusZones.size(); ++i)
-		list->addItem(new QListWidgetItem);
-	list->setCurrentRow(row);
-	loadRow(row);
+	add->setEnabled(!capture.isEmpty());
+	if (!capture.isEmpty()) {
+		for (size_t i = 0; i < focusZones.size(); ++i) {
+			if (focusZones[i].capture != capture)
+				continue;
+			visibleZones.push_back(i);
+			list->addItem(focus_text("Dialog.Focus.Rectangle").arg(visibleZones.size()));
+		}
+	}
+	const int selected = list->count() > 0 ? std::clamp(row, 0, list->count() - 1) : -1;
+	list->setCurrentRow(selected);
+	loadRow(selected);
 }
 
 void FocusZonesWidget::loadRow(int row)
@@ -573,8 +606,7 @@ void FocusZonesWidget::loadRow(int row)
 	moveUp->setEnabled(row > 0);
 	moveDown->setEnabled(selected && row + 1 < list->count());
 	if (selected) {
-		const auto &zone = focusZones[(size_t)row];
-		select_capture(zoneCapture, zone.capture);
+		const auto &zone = focusZones[visibleZones[(size_t)row]];
 		auto loadAxis = [](const AxisControls &controls, const zoominator::FocusAxis &axis) {
 			controls.start->setValue(axis.start);
 			controls.end->setValue(axis.end);
@@ -601,21 +633,18 @@ void FocusZonesWidget::commitEdits()
 zoominator::FocusZone *FocusZonesWidget::editedZone()
 {
 	const int row = list->currentRow();
-	return !loading && row >= 0 ? &focusZones[(size_t)row] : nullptr;
+	return !loading && row >= 0 ? &focusZones[visibleZones[(size_t)row]] : nullptr;
 }
 
 void FocusZonesWidget::refreshPreview()
 {
-	const QString name = previewCapture->currentData().toString();
-	preview->setCapture(name);
-	preview->setZones(focusZones, list->currentRow());
-
-	for (int i = 0; i < list->count(); ++i) {
-		const auto &zone = focusZones[(size_t)i];
-		const QString assignment = zone.capture.isEmpty() ? focus_text("Dialog.Focus.AnyCapture") : zone.capture;
-		auto *item = list->item(i);
-		item->setText(zone.capture.isEmpty() ? focus_text("Dialog.Focus.Rectangle").arg(i + 1)
-						    : focus_text("Dialog.Focus.AssignedRectangle").arg(i + 1).arg(assignment));
-		item->setToolTip(zone.valid() ? assignment : focus_text("Dialog.Focus.InvalidEdges"));
+	std::vector<zoominator::FocusZone> regions;
+	regions.reserve(visibleZones.size());
+	for (size_t i = 0; i < visibleZones.size(); ++i) {
+		const auto &zone = focusZones[visibleZones[i]];
+		regions.push_back(zone);
+		list->item((int)i)->setToolTip(zone.valid() ? QString() : focus_text("Dialog.Focus.InvalidEdges"));
 	}
+	preview->setCapture(editingCapture());
+	preview->setZones(std::move(regions), list->currentRow());
 }

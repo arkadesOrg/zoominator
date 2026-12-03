@@ -1081,8 +1081,8 @@ bool ZoominatorDialog::applySettings(bool updateRuntime)
 		focusZonesWidget->commitEdits();
 		c.autoZoom = focusZonesWidget->autoZoomEnabled();
 		c.focusZones = focusZonesWidget->zones();
-		c.focusEditorRow = std::max(0, focusZonesWidget->selectedRow());
-		c.focusPreviewCapture = focusZonesWidget->previewSource();
+		c.focusEditorRow = std::max(0, focusZonesWidget->selectedZoneIndex());
+		c.focusPreviewCapture = focusZonesWidget->editingCapture();
 		if (c.autoZoom) {
 			const auto hasUsableZone = [&](const auto &zone) {
 				return zone.valid() && (zone.capture.isEmpty() || c.includedSources.contains(zone.capture));
