@@ -550,8 +550,9 @@ void ZoominatorController::frontendEventCallback(enum obs_frontend_event event, 
 
 	if (event == OBS_FRONTEND_EVENT_EXIT)
 		ctl->focusTimer.stop();
-	if (event == OBS_FRONTEND_EVENT_SCENE_CHANGED || event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING ||
-	    event == OBS_FRONTEND_EVENT_EXIT)
+	// OBS also sends SCENE_CHANGED when a transition ends. The focus timer
+	// compares the program scene itself so an in-progress zoom survives that event.
+	if (event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING || event == OBS_FRONTEND_EVENT_EXIT)
 		ctl->finishFocusZoom();
 
 	if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING || event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED ||
