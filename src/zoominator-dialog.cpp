@@ -1,5 +1,8 @@
 #include "zoominator-dialog.hpp"
 #include "zoominator-controller.hpp"
+#if defined(__linux__)
+#include "focus-zones-widget.hpp"
+#endif
 
 #include <obs-module.h>
 #include <obs-frontend-api.h>
@@ -15,7 +18,6 @@ void signal_handler_disconnect(struct signal_handler *handler, const char *signa
 }
 
 #include <QCheckBox>
-#include <QCloseEvent>
 #include <QColor>
 #include <QColorDialog>
 #include <QComboBox>
@@ -35,6 +37,7 @@ void signal_handler_disconnect(struct signal_handler *handler, const char *signa
 #include <QScreen>
 #include <QScrollArea>
 #include <QSet>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStyleFactory>
 #include <QStackedWidget>
@@ -186,7 +189,6 @@ ZoominatorDialog::ZoominatorDialog(QWidget *parent) : QDialog(parent)
 	signal_handler_connect(sh, "source_rename", &ZoominatorDialog::obsSourceChanged, this);
 	obsCallbacksAttached = true;
 
-	refreshLists();
 	loadFromController();
 }
 
@@ -216,10 +218,24 @@ void ZoominatorDialog::detachObsCallbacks()
 	signal_handler_disconnect(sh, "source_rename", &ZoominatorDialog::obsSourceChanged, this);
 }
 
-void ZoominatorDialog::closeEvent(QCloseEvent *event)
+void ZoominatorDialog::done(int result)
 {
-	applyToController();
-	QDialog::closeEvent(event);
+	if (closingForShutdown || applySettings(true))
+		QDialog::done(result);
+}
+
+void ZoominatorDialog::prepareForShutdown()
+{
+	if (closingForShutdown)
+		return;
+	closingForShutdown = true;
+	if (isVisible())
+		applySettings(false);
+#if defined(__linux__)
+	if (focusZonesWidget)
+		focusZonesWidget->stopPreview();
+#endif
+	detachObsCallbacks();
 }
 
 void ZoominatorDialog::obsFrontendEvent(enum obs_frontend_event event, void *data)
@@ -232,11 +248,15 @@ void ZoominatorDialog::obsFrontendEvent(enum obs_frontend_event event, void *dat
 	 * (a child of the main window) is destroyed later. Let go now, while the
 	 * API is still there to unregister from. */
 	if (event == OBS_FRONTEND_EVENT_EXIT) {
-		dlg->detachObsCallbacks();
+		dlg->prepareForShutdown();
 		return;
 	}
 
-	QMetaObject::invokeMethod(dlg, "refreshLists", Qt::QueuedConnection);
+	// The sources list spans the collection. Program and preview switches
+	// are frequent with Advanced Scene Switcher and do not change that list.
+	if (event == OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED || event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED ||
+	    event == OBS_FRONTEND_EVENT_FINISHED_LOADING)
+		QMetaObject::invokeMethod(dlg, "populateSourcesTab", Qt::QueuedConnection);
 }
 
 void ZoominatorDialog::obsSourceChanged(void *data, struct calldata *)
@@ -628,10 +648,32 @@ void ZoominatorDialog::buildUi()
 		lstSources->setAlternatingRowColors(true);
 		lstSources->setSortingEnabled(false);
 		lstSources->setFrameShape(QFrame::NoFrame);
+		connect(lstSources, &QListWidget::itemChanged, this, [this](const QListWidgetItem *item) {
+			const QString name = item->data(Qt::UserRole).toString();
+			if (item->checkState() == Qt::Checked)
+				includedSourcesDraft.insert(name);
+			else
+				includedSourcesDraft.remove(name);
+		});
 		lay->addWidget(lstSources, 1);
 
 		addPage(page, T("Dialog.Tab.Sources"));
 	}
+
+#if defined(__linux__)
+	focusZonesWidget = new FocusZonesWidget;
+	auto *focusPage = wrapScrollable(focusZonesWidget);
+	focusPage->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+	const int focusTab = pages->count();
+	addPage(focusPage, T("Dialog.Tab.FocusZones"));
+	connect(tabBar, &QTabBar::currentChanged, this, [this, focusTab](int index) {
+		if (index != focusTab || !screen())
+			return;
+		const int previewWidth = std::min(840, screen()->availableGeometry().width() - 40);
+		if (width() < previewWidth)
+			resize(previewWidth, height());
+	});
+#endif
 
 	connect(tabBar, &QTabBar::currentChanged, pages, &QStackedWidget::setCurrentIndex);
 
@@ -729,19 +771,7 @@ void ZoominatorDialog::populateSourcesTab()
 	if (!lstSources)
 		return;
 
-	auto &c = ZoominatorController::instance();
-
-	QSet<QString> included;
-	if (lstSources->count() > 0) {
-		for (int i = 0; i < lstSources->count(); i++) {
-			const QListWidgetItem *it = lstSources->item(i);
-			if (it && it->checkState() == Qt::Checked)
-				included.insert(it->data(Qt::UserRole).toString());
-		}
-	} else {
-		included = c.includedSources;
-	}
-
+	const QSignalBlocker blocker(lstSources);
 	lstSources->clear();
 
 	struct Collector {
@@ -775,7 +805,10 @@ void ZoominatorDialog::populateSourcesTab()
 						col2->map->insert(qname, id ? QString::fromUtf8(id) : QString());
 					}
 
-					if (obs_scene_t *sub = obs_scene_from_source(src))
+					obs_scene_t *sub = obs_sceneitem_is_group(item)
+								   ? obs_sceneitem_group_get_scene(item)
+								   : obs_scene_from_source(src);
+					if (sub)
 						Collector::visitScene(sub, col2);
 
 					return true;
@@ -797,18 +830,32 @@ void ZoominatorDialog::populateSourcesTab()
 		},
 		&collector);
 
-	QStringList names = sourceMap.keys();
+	QSet<QString> allNames = includedSourcesDraft;
+	for (auto it = sourceMap.cbegin(); it != sourceMap.cend(); ++it)
+		allNames.insert(it.key());
+	QStringList names = allNames.values();
 	names.sort(Qt::CaseInsensitive);
 
 	for (const QString &name : names) {
 		const QString kind = friendlySourceKind(sourceMap.value(name));
-		const QString label = kind.isEmpty() ? name : QStringLiteral("%1  [%2]").arg(name, kind);
+		QString label = kind.isEmpty() ? name : QStringLiteral("%1  [%2]").arg(name, kind);
+		if (!sourceMap.contains(name))
+			label = T("Dialog.SourceUnavailable").arg(name);
 
 		auto *litem = new QListWidgetItem(label, lstSources);
 		litem->setData(Qt::UserRole, name);
 		litem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsUserCheckable);
-		litem->setCheckState(included.contains(name) ? Qt::Checked : Qt::Unchecked);
+		litem->setCheckState(includedSourcesDraft.contains(name) ? Qt::Checked : Qt::Unchecked);
 	}
+#if defined(__linux__)
+	if (focusZonesWidget) {
+		QStringList captures;
+		for (const QString &name : names)
+			if (sourceMap.value(name).startsWith(QStringLiteral("pipewire-")))
+				captures.append(name);
+		focusZonesWidget->setCaptures(captures);
+	}
+#endif
 }
 
 void ZoominatorDialog::populateSources()
@@ -891,7 +938,7 @@ void ZoominatorDialog::loadFromController()
 {
 	loading = true;
 	auto &c = ZoominatorController::instance();
-
+	includedSourcesDraft = c.includedSources;
 	refreshLists();
 
 	{
@@ -963,17 +1010,23 @@ void ZoominatorDialog::loadFromController()
 		chkDebug->setChecked(c.debug);
 	}
 
-	if (lstSources)
-		lstSources->clear();
-	populateSourcesTab();
+#if defined(__linux__)
+	if (focusZonesWidget)
+		focusZonesWidget->load(c.autoZoom, c.focusZones, c.focusEditorRow, c.focusPreviewCapture);
+#endif
 
 	loading = false;
 }
 
 void ZoominatorDialog::applyToController()
 {
+	applySettings(true);
+}
+
+bool ZoominatorDialog::applySettings(bool updateRuntime)
+{
 	if (loading)
-		return;
+		return false;
 
 	auto &c = ZoominatorController::instance();
 
@@ -1023,24 +1076,40 @@ void ZoominatorDialog::applyToController()
 		c.markerColor = (uint32_t)btnMarkerColor->property("markerRgba").toUInt();
 	c.debug = chkDebug->isChecked();
 
-	c.includedSources.clear();
-	if (lstSources) {
-		for (int i = 0; i < lstSources->count(); i++) {
-			const QListWidgetItem *it = lstSources->item(i);
-			if (it && it->checkState() == Qt::Checked)
-				c.includedSources.insert(it->data(Qt::UserRole).toString());
+	c.includedSources = includedSourcesDraft;
+
+	const char *status = "Dialog.SettingsApplied";
+#if defined(__linux__)
+	if (focusZonesWidget) {
+		focusZonesWidget->commitEdits();
+		c.autoZoom = focusZonesWidget->autoZoomEnabled();
+		c.focusZones = focusZonesWidget->zones();
+		c.focusEditorRow = std::max(0, focusZonesWidget->selectedZoneIndex());
+		c.focusPreviewCapture = focusZonesWidget->editingCapture();
+		if (c.autoZoom) {
+			const auto hasUsableZone = [&](const auto &zone) {
+				return zone.valid() && (!zone.capture.isEmpty() || !c.includedSources.isEmpty());
+			};
+			if (c.focusZones.empty())
+				status = "Dialog.Focus.AddZone";
+			else if (std::none_of(c.focusZones.begin(), c.focusZones.end(), hasUsableZone))
+				status = "Dialog.Focus.NoUsableZone";
 		}
 	}
-
-	c.saveSettings();
-	c.rebuildRuntimeHooks();
-	lblStatus->setText(T("Dialog.SettingsApplied"));
+#endif
+	const bool saved = c.saveSettings();
+	if (updateRuntime) {
+		c.refreshFocusZones();
+		c.rebuildRuntimeHooks();
+	}
+	lblStatus->setText(T(saved ? status : "Dialog.SettingsSaveFailed"));
+	return saved;
 }
 
 void ZoominatorDialog::testZoom()
 {
-	applyToController();
-	lblStatus->setText(T("Dialog.TestStatus"));
+	if (applySettings(true))
+		lblStatus->setText(T("Dialog.TestStatus"));
 }
 
 void ZoominatorDialog::clearHotkey()

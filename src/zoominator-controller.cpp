@@ -20,7 +20,9 @@
 #include <cmath>
 #include <algorithm>
 #include <functional>
+#include <limits>
 
+#include <QFile>
 #include <QFileInfo>
 
 #ifdef _WIN32
@@ -104,6 +106,7 @@ bool ZoominatorController::usesWheelZoomGesture() const
 
 void ZoominatorController::beginWheelZoomGesture()
 {
+	finishFocusZoom();
 	zoomAdjustButtonHeld = true;
 	zoomAdjustedDuringButtonHold = false;
 	wheelDeltaRemainder = 0;
@@ -241,6 +244,33 @@ static void collect_live_scene_items(obs_scene_t *scene, std::vector<obs_sceneit
 	obs_scene_enum_items(scene, Ctx::enum_cb, &ctx);
 }
 
+// Visit captures in stacking order, including captures inside scenes and groups.
+static void visit_scene_items(obs_scene_t *scene, bool visibleOnly,
+			      const std::function<void(obs_sceneitem_t *)> &visit)
+{
+	if (!scene)
+		return;
+
+	struct Traversal {
+		bool visibleOnly;
+		const std::function<void(obs_sceneitem_t *)> &visit;
+	} traversal{visibleOnly, visit};
+	obs_scene_enum_items(
+		scene,
+		[](obs_scene_t *, obs_sceneitem_t *item, void *data) {
+			const auto &traversal = *static_cast<const Traversal *>(data);
+			if (traversal.visibleOnly && !obs_sceneitem_visible(item))
+				return true;
+			traversal.visit(item);
+			obs_source_t *source = obs_sceneitem_get_source(item);
+			obs_scene_t *child = obs_sceneitem_is_group(item) ? obs_sceneitem_group_get_scene(item)
+									: obs_scene_from_source(source);
+			visit_scene_items(child, traversal.visibleOnly, traversal.visit);
+			return true;
+		},
+		&traversal);
+}
+
 static bool scene_item_pointer_is_live(obs_scene_t *scene, obs_sceneitem_t *item)
 {
 	if (!scene || !item)
@@ -284,6 +314,11 @@ ZoominatorController::ZoominatorController()
 	tickTimer.setInterval(16);
 	tickTimer.setTimerType(Qt::PreciseTimer);
 	connect(&tickTimer, &QTimer::timeout, this, &ZoominatorController::onTick);
+#if defined(__linux__)
+	focusTimer.setInterval(16);
+	focusTimer.setTimerType(Qt::PreciseTimer);
+	connect(&focusTimer, &QTimer::timeout, this, &ZoominatorController::tickFocusZone);
+#endif
 }
 
 ZoominatorController::~ZoominatorController()
@@ -291,9 +326,9 @@ ZoominatorController::~ZoominatorController()
 	markerSource = nullptr;
 }
 
-QString ZoominatorController::configPath() const
+QString ZoominatorController::configPath(const char *file) const
 {
-	char *path = obs_module_config_path("zoominator.json");
+	char *path = obs_module_config_path(file);
 	if (!path)
 		return {};
 	QString p = QString::fromUtf8(path);
@@ -368,8 +403,8 @@ void ZoominatorController::applySceneItemTransform(obs_sceneitem_t *item, const 
 
 void ZoominatorController::loadRecoveryMap(obs_data_t *data)
 {
-	recoveryTransforms.clear();
-	if (!data)
+	pendingRecoveryTransforms.clear();
+	if (!data || !obs_data_get_bool(data, "recovery_active"))
 		return;
 
 	obs_data_array_t *arr = obs_data_get_array(data, "recovery_transforms");
@@ -400,7 +435,7 @@ void ZoominatorController::loadRecoveryMap(obs_data_t *data)
 			state.crop.right = (int)obs_data_get_int(row, "crop_right");
 			state.crop.bottom = (int)obs_data_get_int(row, "crop_bottom");
 			state.valid = true;
-			recoveryTransforms.insert(QString::fromUtf8(rawKey), state);
+			pendingRecoveryTransforms.insert(QString::fromUtf8(rawKey), state);
 		}
 
 		obs_data_release(row);
@@ -415,7 +450,10 @@ void ZoominatorController::saveRecoveryMap(obs_data_t *data)
 		return;
 
 	obs_data_array_t *arr = obs_data_array_create();
-	for (auto it = recoveryTransforms.constBegin(); it != recoveryTransforms.constEnd(); ++it) {
+	QHash<QString, OrigState> records = pendingRecoveryTransforms;
+	for (auto it = recoveryTransforms.cbegin(); it != recoveryTransforms.cend(); ++it)
+		records.insert(it.key(), it.value());
+	for (auto it = records.cbegin(); it != records.cend(); ++it) {
 		const OrigState &state = it.value();
 		if (!state.valid)
 			continue;
@@ -457,104 +495,51 @@ void ZoominatorController::scheduleSettingsSave(int delayMs)
 	});
 }
 
-void ZoominatorController::restoreRecoveryIfNeeded()
+bool ZoominatorController::restoreRecoveryItem(obs_sceneitem_t *item)
 {
-	if (!recoveryActive)
-		return;
+	if (pendingRecoveryTransforms.isEmpty())
+		return false;
 
-	if (recoveryTransforms.isEmpty()) {
-		clearRecoveryActive();
-		return;
-	}
+	const QString key = sceneItemKey(item);
+	if (key.isEmpty())
+		return false;
 
-	restoringRecovery = true;
-
-	obs_frontend_source_list scenes{};
-	obs_frontend_get_scenes(&scenes);
-
-	struct Ctx {
-		ZoominatorController *ctl = nullptr;
-		int restored = 0;
-		static void enumScene(obs_scene_t *scene, Ctx *ctx)
-		{
-			if (!scene || !ctx || !ctx->ctl)
-				return;
-			obs_scene_enum_items(
-				scene,
-				[](obs_scene_t *, obs_sceneitem_t *item, void *param) -> bool {
-					auto *ctx = static_cast<Ctx *>(param);
-					if (!ctx || !ctx->ctl || !item)
-						return true;
-
-					const QString key = ctx->ctl->sceneItemKey(item);
-					if (!key.isEmpty() && ctx->ctl->recoveryTransforms.contains(key)) {
-						ctx->ctl->applySceneItemTransform(
-							item, ctx->ctl->recoveryTransforms.value(key));
-						ctx->restored++;
-					} else {
-						obs_source_t *src = obs_sceneitem_get_source(item);
-						obs_scene_t *scene = obs_sceneitem_get_scene(item);
-						obs_source_t *sceneSource = scene ? obs_scene_get_source(scene)
-										  : nullptr;
-						const char *sceneName = sceneSource ? obs_source_get_name(sceneSource)
-										    : nullptr;
-						const char *sourceName = src ? obs_source_get_name(src) : nullptr;
-						if (sceneName && *sceneName && sourceName && *sourceName) {
-							const QString prefix =
-								QStringLiteral("%1::%2::")
-									.arg(QString::fromUtf8(sceneName))
-									.arg(QString::fromUtf8(sourceName));
-							QString matched;
-							for (auto it = ctx->ctl->recoveryTransforms.constBegin();
-							     it != ctx->ctl->recoveryTransforms.constEnd(); ++it) {
-								if (!it.key().startsWith(prefix))
-									continue;
-								if (!matched.isEmpty()) {
-									matched.clear();
-									break;
-								}
-								matched = it.key();
-							}
-							if (!matched.isEmpty()) {
-								ctx->ctl->applySceneItemTransform(
-									item,
-									ctx->ctl->recoveryTransforms.value(matched));
-								ctx->restored++;
-							}
-						}
-					}
-
-					obs_source_t *src = obs_sceneitem_get_source(item);
-					obs_scene_t *subScene = src ? obs_scene_from_source(src) : nullptr;
-					if (subScene)
-						Ctx::enumScene(subScene, ctx);
-
-					return true;
-				},
-				ctx);
+	auto match = pendingRecoveryTransforms.find(key);
+	if (match == pendingRecoveryTransforms.end()) {
+		const QString prefix = key.left(key.lastIndexOf(QStringLiteral("::")) + 2);
+		for (auto it = pendingRecoveryTransforms.begin(); it != pendingRecoveryTransforms.end(); ++it) {
+			if (!it.key().startsWith(prefix))
+				continue;
+			if (match != pendingRecoveryTransforms.end())
+				return false;
+			match = it;
 		}
-	};
-
-	Ctx ctx{this};
-	for (size_t i = 0; i < scenes.sources.num; i++) {
-		obs_source_t *sceneSource = scenes.sources.array[i];
-		obs_scene_t *scene = sceneSource ? obs_scene_from_source(sceneSource) : nullptr;
-		if (scene)
-			Ctx::enumScene(scene, &ctx);
 	}
+	if (match == pendingRecoveryTransforms.end())
+		return false;
 
-	obs_frontend_source_list_free(&scenes);
-
-	restoringRecovery = false;
-	if (ctx.restored > 0)
-		clearRecoveryActive();
+	applySceneItemTransform(item, match.value());
+	pendingRecoveryTransforms.erase(match);
+	return true;
 }
 
 void ZoominatorController::requestRecoveryRestore()
 {
-	if (shuttingDown || !recoveryActive)
+	if (shuttingDown || pendingRecoveryTransforms.isEmpty() || focusItem ||
+	    tickingWanted.load(std::memory_order_acquire))
 		return;
-	restoreRecoveryIfNeeded();
+
+	bool restored = false;
+	obs_frontend_source_list scenes{};
+	obs_frontend_get_scenes(&scenes);
+	for (size_t i = 0; i < scenes.sources.num && !pendingRecoveryTransforms.isEmpty(); ++i) {
+		visit_scene_items(obs_scene_from_source(scenes.sources.array[i]), false,
+				  [&](obs_sceneitem_t *item) { restored |= restoreRecoveryItem(item); });
+	}
+	obs_frontend_source_list_free(&scenes);
+
+	if (restored)
+		saveRecoveryState();
 }
 
 void ZoominatorController::frontendEventCallback(enum obs_frontend_event event, void *data)
@@ -563,6 +548,13 @@ void ZoominatorController::frontendEventCallback(enum obs_frontend_event event, 
 	if (!ctl || ctl->shuttingDown)
 		return;
 
+	if (event == OBS_FRONTEND_EVENT_EXIT)
+		ctl->focusTimer.stop();
+	// OBS also sends SCENE_CHANGED when a transition ends. The focus timer
+	// compares the program scene itself so an in-progress zoom survives that event.
+	if (event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING || event == OBS_FRONTEND_EVENT_EXIT)
+		ctl->finishFocusZoom();
+
 	if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING || event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED ||
 	    event == OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED) {
 		QTimer::singleShot(750, ctl, [ctl]() { ctl->requestRecoveryRestore(); });
@@ -570,22 +562,13 @@ void ZoominatorController::frontendEventCallback(enum obs_frontend_event event, 
 	}
 }
 
-void ZoominatorController::markRecoveryActive()
+void ZoominatorController::clearZoomRecovery()
 {
-	if (recoveryActive)
+	if (recoveryTransforms.isEmpty())
 		return;
-	recoveryActive = true;
+	recoveryTransforms.clear();
 	if (!shuttingDown)
-		saveSettings();
-}
-
-void ZoominatorController::clearRecoveryActive()
-{
-	if (!recoveryActive)
-		return;
-	recoveryActive = false;
-	if (!shuttingDown)
-		saveSettings();
+		saveRecoveryState();
 }
 
 static void ensure_parent_dir_exists(const QString &filePath)
@@ -598,6 +581,48 @@ static void ensure_parent_dir_exists(const QString &filePath)
 		return;
 	QByteArray dirUtf8 = dir.toUtf8();
 	os_mkdirs(dirUtf8.constData());
+}
+
+static bool write_plugin_settings(obs_data_t *data, const QString &path)
+{
+	if (!path.isEmpty()) {
+		ensure_parent_dir_exists(path);
+		const QByteArray json = obs_data_get_json(data);
+		// Avoid replacing the previous backup when the user applies unchanged settings.
+		QFile current(path);
+		if (!json.isEmpty() && current.open(QIODevice::ReadOnly)) {
+			const bool unchanged = current.readAll() == json;
+			current.close();
+			if (unchanged)
+				return true;
+		}
+		if (!json.isEmpty() && os_quick_write_utf8_file_safe(path.toUtf8().constData(), json.constData(),
+								    (size_t)json.size(), false, "tmp", "bak"))
+			return true;
+	}
+	blog(LOG_WARNING, "[Zoominator] Could not save settings to '%s'.", path.toUtf8().constData());
+	return false;
+}
+
+void ZoominatorController::loadRecoveryState(obs_data_t *legacySettings)
+{
+	const QString path = configPath("zoom-recovery.json");
+	OBSDataAutoRelease data =
+		path.isEmpty() ? nullptr : obs_data_create_from_json_file_safe(path.toUtf8().constData(), "bak");
+	obs_data_t *state = data ? data.Get() : legacySettings;
+	loadRecoveryMap(state);
+
+	// Preserve active recovery from older versions before rewriting their settings file.
+	if (!data && !pendingRecoveryTransforms.isEmpty())
+		saveRecoveryState();
+}
+
+void ZoominatorController::saveRecoveryState()
+{
+	OBSDataAutoRelease data = obs_data_create();
+	obs_data_set_bool(data, "recovery_active", !pendingRecoveryTransforms.isEmpty() || !recoveryTransforms.isEmpty());
+	saveRecoveryMap(data);
+	write_plugin_settings(data, configPath("zoom-recovery.json"));
 }
 
 void ZoominatorController::initialize()
@@ -622,6 +647,7 @@ void ZoominatorController::initialize()
 	obs_frontend_add_event_callback(frontendEventCallback, this);
 	obs_add_tick_callback(videoTickCallback, this);
 	tickCallbackAdded = true;
+	refreshFocusZones();
 	QTimer::singleShot(1500, this, [this]() { installHooks(); });
 	QTimer::singleShot(3000, this, [this]() { requestRecoveryRestore(); });
 	QTimer::singleShot(5000, this, [this]() { cleanup_legacy_marker_items_all_scenes(markerSource); });
@@ -629,6 +655,10 @@ void ZoominatorController::initialize()
 
 void ZoominatorController::shutdown()
 {
+	if (dialog)
+		dialog->prepareForShutdown();
+	focusTimer.stop();
+	finishFocusZoom();
 	shuttingDown = true;
 	/* Must come first: obs_remove_tick_callback blocks until any in-flight tick
 	 * returns, so after this the graphics thread can no longer touch our state
@@ -705,6 +735,10 @@ void ZoominatorController::loadSettings()
 	mouseIdleTimeoutMs = 0;
 	portraitCover = true;
 	zoomWithinItemBounds = false;
+	autoZoom = false;
+	focusZones.clear();
+	focusEditorRow = 0;
+	focusPreviewCapture.clear();
 	showCursorMarker = false;
 	showMarkerWhenNotZoomed = false;
 	markerOnlyOnClick = true;
@@ -719,6 +753,7 @@ void ZoominatorController::loadSettings()
 
 	QByteArray pUtf8 = p.toUtf8();
 	obs_data_t *data = obs_data_create_from_json_file_safe(pUtf8.constData(), "bak");
+	loadRecoveryState(data);
 	if (!data)
 		return;
 
@@ -900,6 +935,29 @@ void ZoominatorController::loadSettings()
 		portraitCover = obs_data_get_bool(data, "portrait_cover");
 	if (obs_data_has_user_value(data, "zoom_within_item_bounds"))
 		zoomWithinItemBounds = obs_data_get_bool(data, "zoom_within_item_bounds");
+	autoZoom = obs_data_get_bool(data, "focus_auto_zoom");
+	const long long editorRow = obs_data_get_int(data, "focus_editor_row");
+	focusEditorRow = (int)std::clamp(editorRow, 0LL, (long long)std::numeric_limits<int>::max());
+	focusPreviewCapture = getStr("focus_preview_capture");
+	auto readFocusAxis = [](obs_data_t *entry, const char *start, const char *end, const char *size) {
+		return zoominator::FocusAxis{clampd(obs_data_get_double(entry, start), 0.0, 100.0),
+					   clampd(obs_data_get_double(entry, end), 0.0, 100.0),
+					   (int)std::clamp(obs_data_get_int(entry, size), 0LL, 32768LL)};
+	};
+	if (obs_data_array_t *zones = obs_data_get_array(data, "focus_zones")) {
+		for (size_t i = 0; i < obs_data_array_count(zones); ++i) {
+			obs_data_t *entry = obs_data_array_item(zones, i);
+			focusZones.push_back({QString::fromUtf8(obs_data_get_string(entry, "capture")),
+					      readFocusAxis(entry, "left", "right", "width"),
+					      readFocusAxis(entry, "top", "bottom", "height")});
+			obs_data_release(entry);
+		}
+		obs_data_array_release(zones);
+	} else if (obs_data_has_user_value(data, "focus_right_pct") && !getStr("focus_capture").isEmpty()) {
+		focusZones.push_back({getStr("focus_capture"),
+				      readFocusAxis(data, "focus_left_pct", "focus_right_pct", "focus_width"),
+				      readFocusAxis(data, "focus_top_pct", "focus_bottom_pct", "focus_height")});
+	}
 	if (obs_data_has_user_value(data, "show_cursor_marker"))
 		showCursorMarker = obs_data_get_bool(data, "show_cursor_marker");
 	if (obs_data_has_user_value(data, "show_marker_when_not_zoomed"))
@@ -933,9 +991,6 @@ void ZoominatorController::loadSettings()
 		obs_data_array_release(incArr);
 	}
 
-	recoveryActive = obs_data_get_bool(data, "recovery_active");
-	loadRecoveryMap(data);
-
 	obs_data_release(data);
 
 	logi(debug, "[Zoominator] Loaded settings from: %s", pUtf8.constData());
@@ -949,13 +1004,9 @@ void ZoominatorController::notifySettingsChanged()
 	emit settingsChanged();
 }
 
-void ZoominatorController::saveSettings()
+bool ZoominatorController::saveSettings()
 {
 	const QString p = configPath();
-	if (p.isEmpty())
-		return;
-
-	ensure_parent_dir_exists(p);
 
 	obs_data_t *data = obs_data_create();
 	obs_data_set_string(data, "screen_key", screenKey.toUtf8().constData());
@@ -988,7 +1039,6 @@ void ZoominatorController::saveSettings()
 	obs_data_set_string(data, "zoom_anchor", zoomAnchorModeToString(zoomAnchor).toUtf8().constData());
 	/* Kept so a downgrade to an older build still finds a setting it understands. */
 	obs_data_set_bool(data, "follow_mouse", zoomAnchor == ZoomAnchorMode::CursorFollow);
-	followMouseRuntimeEnabled = true;
 	obs_data_set_double(data, "follow_speed", followSpeed);
 	obs_data_set_bool(data, "center_cursor_until_edge", centerCursorUntilEdge);
 	obs_data_set_int(data, "edge_overflow_margin_pct", edgeOverflowMarginPct);
@@ -997,6 +1047,24 @@ void ZoominatorController::saveSettings()
 	obs_data_set_int(data, "mouse_idle_timeout_ms", mouseIdleTimeoutMs);
 	obs_data_set_bool(data, "portrait_cover", portraitCover);
 	obs_data_set_bool(data, "zoom_within_item_bounds", zoomWithinItemBounds);
+	obs_data_set_bool(data, "focus_auto_zoom", autoZoom);
+	obs_data_set_int(data, "focus_editor_row", focusEditorRow);
+	obs_data_set_string(data, "focus_preview_capture", focusPreviewCapture.toUtf8().constData());
+	obs_data_array_t *zones = obs_data_array_create();
+	for (const auto &zone : focusZones) {
+		obs_data_t *entry = obs_data_create();
+		obs_data_set_string(entry, "capture", zone.capture.toUtf8().constData());
+		obs_data_set_double(entry, "left", zone.horizontal.start);
+		obs_data_set_double(entry, "right", zone.horizontal.end);
+		obs_data_set_double(entry, "top", zone.vertical.start);
+		obs_data_set_double(entry, "bottom", zone.vertical.end);
+		obs_data_set_int(entry, "width", zone.horizontal.pixels);
+		obs_data_set_int(entry, "height", zone.vertical.pixels);
+		obs_data_array_push_back(zones, entry);
+		obs_data_release(entry);
+	}
+	obs_data_set_array(data, "focus_zones", zones);
+	obs_data_array_release(zones);
 	obs_data_set_bool(data, "show_cursor_marker", showCursorMarker);
 	obs_data_set_bool(data, "show_marker_when_not_zoomed", showMarkerWhenNotZoomed);
 	obs_data_set_bool(data, "marker_only_on_click", true);
@@ -1004,11 +1072,10 @@ void ZoominatorController::saveSettings()
 	obs_data_set_int(data, "marker_size", markerSize);
 	obs_data_set_int(data, "marker_thickness", markerThickness);
 	obs_data_set_bool(data, "debug", debug);
-	obs_data_set_bool(data, "recovery_active", recoveryActive);
-	saveRecoveryMap(data);
-
 	obs_data_array_t *incArr = obs_data_array_create();
-	for (const QString &incName : includedSources) {
+	QStringList sourceNames = includedSources.values();
+	sourceNames.sort();
+	for (const QString &incName : sourceNames) {
 		obs_data_t *incItem = obs_data_create();
 		obs_data_set_string(incItem, "name", incName.toUtf8().constData());
 		obs_data_array_push_back(incArr, incItem);
@@ -1017,14 +1084,15 @@ void ZoominatorController::saveSettings()
 	obs_data_set_array(data, "included_sources", incArr);
 	obs_data_array_release(incArr);
 
-	QByteArray pUtf8 = p.toUtf8();
-	obs_data_save_json_safe(data, pUtf8.constData(), "tmp", "bak");
+	const bool saved = write_plugin_settings(data, p);
 	obs_data_release(data);
 
-	logi(debug, "[Zoominator] Saved settings to: %s", pUtf8.constData());
+	if (saved)
+		logi(debug, "[Zoominator] Saved settings to: %s", p.toUtf8().constData());
 
 	rebuildTriggersFromSettings();
 	emit settingsChanged();
+	return saved;
 }
 
 void ZoominatorController::rebuildRuntimeHooks()
@@ -1047,7 +1115,8 @@ void ZoominatorController::ensureTicking(bool on)
 
 void ZoominatorController::startZoomIn()
 {
-	markRecoveryActive();
+	finishFocusZoom();
+	requestRecoveryRestore();
 	lastTickMs = 0;
 	pendingFinish.store(false, std::memory_order_release);
 	animDir.store(+1, std::memory_order_relaxed);
@@ -1060,6 +1129,7 @@ void ZoominatorController::startZoomIn()
 
 void ZoominatorController::startZoomOut()
 {
+	finishFocusZoom();
 	lastTickMs = 0;
 	animDir.store(-1, std::memory_order_relaxed);
 	tickingWanted.store(true, std::memory_order_release);
@@ -2129,6 +2199,287 @@ void ZoominatorController::refreshCaptureTargets(qint64 nowMs)
 #endif
 }
 
+#if defined(__linux__)
+static bool pipewire_cursor_position(obs_source_t *source, int &x, int &y)
+{
+	const char *id = source ? obs_source_get_id(source) : nullptr;
+	if (!id || !QString::fromUtf8(id).startsWith(QStringLiteral("pipewire-")))
+		return false;
+
+	uint8_t storage[256];
+	calldata_t params;
+	calldata_init_fixed(&params, storage, sizeof(storage));
+	if (!proc_handler_call(obs_source_get_proc_handler(source), "get_cursor_position", &params) ||
+	    !calldata_bool(&params, "valid"))
+		return false;
+
+	x = (int)calldata_int(&params, "x");
+	y = (int)calldata_int(&params, "y");
+	return true;
+}
+
+bool ZoominatorController::mapPipeWireCursor(obs_scene_t *scene, int &x, int &y, float &sx, float &sy) const
+{
+	if (!scene)
+		return false;
+
+	// Prefer the topmost visible capture with a cursor inside its crop.
+	for (auto it = sceneItems.rbegin(); it != sceneItems.rend(); ++it) {
+		const auto &state = *it;
+		if (!state.item || !state.orig.valid || !obs_sceneitem_visible(state.item) ||
+		    obs_sceneitem_get_scene(state.item) != scene)
+			continue;
+
+		obs_source_t *source = obs_sceneitem_get_source(state.item);
+		int cx = 0, cy = 0;
+		if (!pipewire_cursor_position(source, cx, cy))
+			continue;
+
+		const auto &orig = state.orig;
+		zoominator::CaptureMap map;
+		map.rectW = map.srcW = obs_source_get_width(source);
+		map.rectH = map.srcH = obs_source_get_height(source);
+		map.cropL = orig.crop.left;
+		map.cropT = orig.crop.top;
+		map.cropR = orig.crop.right;
+		map.cropB = orig.crop.bottom;
+		map.posX = orig.effectivePos.x;
+		map.posY = orig.effectivePos.y;
+		map.scaleX = orig.effectiveScale.x;
+		map.scaleY = orig.effectiveScale.y;
+		map.rotDeg = orig.rot;
+
+		double mx = 0.0, my = 0.0;
+		bool inside = false;
+		if (zoominator::capture_map_cursor(map, cx, cy, mx, my, inside) && inside) {
+			x = cx;
+			y = cy;
+			sx = (float)mx;
+			sy = (float)my;
+			return true;
+		}
+	}
+	return false;
+}
+#endif
+
+void ZoominatorController::refreshFocusZones()
+{
+	focusTimer.stop();
+	finishFocusZoom();
+#if defined(__linux__)
+	if (!shuttingDown && autoZoom && !focusZones.empty())
+		focusTimer.start();
+#endif
+}
+
+static void set_focus_crop_and_scale(obs_scene_t *scene, obs_sceneitem_t *item, const obs_sceneitem_crop &crop,
+				     const vec2 &scale)
+{
+	struct Update {
+		obs_sceneitem_t *item;
+		const obs_sceneitem_crop &crop;
+		const vec2 &scale;
+	} update{item, crop, scale};
+	obs_scene_atomic_update(
+		scene,
+		[](void *data, obs_scene_t *scene) {
+			const auto &update = *static_cast<const Update *>(data);
+			if (obs_sceneitem_get_scene(update.item) != scene)
+				return;
+			obs_sceneitem_defer_update_begin(update.item);
+			obs_sceneitem_set_crop(update.item, &update.crop);
+			obs_sceneitem_set_scale(update.item, &update.scale);
+			obs_sceneitem_defer_update_end(update.item);
+		},
+		&update);
+}
+
+void ZoominatorController::finishFocusZoom()
+{
+	focusCandidate = nullptr;
+	focusDwell.invalidate();
+	focusCandidateZone = -1;
+	if (!focusItem)
+		return;
+
+	set_focus_crop_and_scale(focusItemScene, focusItem, focusOriginal.crop, focusOriginal.scale);
+	focusItem = nullptr;
+	focusItemScene = nullptr;
+	focusScene = nullptr;
+	focusProgress = 0.0;
+	clearZoomRecovery();
+}
+
+#if defined(__linux__)
+void ZoominatorController::tickFocusZone()
+{
+	// Manual gestures own the scene transforms until their animation is over.
+	if (tickingWanted.load(std::memory_order_acquire) || zoomAdjustButtonHeld) {
+		finishFocusZoom();
+		return;
+	}
+
+	OBSSourceAutoRelease currentScene = obs_frontend_get_current_scene();
+	obs_scene_t *scene = obs_scene_from_source(currentScene);
+	if (!scene || (focusItem && focusScene.Get() != currentScene.Get())) {
+		finishFocusZoom();
+		return;
+	}
+
+	struct Hover {
+		OBSSceneItem item;
+		OrigState original;
+		QSize size;
+		QPoint cursor;
+		int zone = -1;
+	} hover;
+
+	bool activeItemVisible = false;
+	bool recovered = false;
+	auto sample = [&](obs_sceneitem_t *item) {
+		if (focusItem) {
+			if (item != focusItem.Get() || obs_sceneitem_get_scene(item) != focusItemScene.Get())
+				return;
+			activeItemVisible = true;
+		}
+		obs_source_t *source = obs_sceneitem_get_source(item);
+		if (!source)
+			return;
+		const QString name = QString::fromUtf8(obs_source_get_name(source));
+
+		const QSize size((int)obs_source_get_width(source), (int)obs_source_get_height(source));
+		QPoint cursor;
+		if (size.isEmpty() || !pipewire_cursor_position(source, cursor.rx(), cursor.ry()))
+			return;
+
+		if (!focusItem)
+			recovered |= restoreRecoveryItem(item);
+		const OrigState original = focusItem ? focusOriginal : readSceneItemTransform(item);
+		const auto &crop = original.crop;
+		if (cursor.x() < crop.left || cursor.x() >= size.width() - crop.right ||
+		    cursor.y() < crop.top || cursor.y() >= size.height() - crop.bottom)
+			return;
+
+		const size_t start = focusItem ? (size_t)focusActiveZone : 0;
+		const size_t end = focusItem ? start + 1 : focusZones.size();
+		for (size_t i = start; i < end; ++i) {
+			const auto &zone = focusZones[i];
+			// A capture-specific rectangle is itself an auto-zoom target.
+			if (!zone.valid() || !zone.appliesTo(name) ||
+			    (zone.capture.isEmpty() && !includedSources.contains(name)))
+				continue;
+			const QRectF rect = zone.rect(size);
+			if (cursor.x() >= rect.left() && cursor.x() < rect.right() &&
+			    cursor.y() >= rect.top() && cursor.y() < rect.bottom()) {
+				hover = {item, original, size, cursor, (int)i};
+				break;
+			}
+		}
+	};
+
+	visit_scene_items(scene, true, sample);
+	if (recovered)
+		saveRecoveryState();
+	if (focusItem && !activeItemVisible) {
+		finishFocusZoom();
+		return;
+	}
+
+	const bool inside = hover.zone >= 0;
+	if (!focusItem) {
+		if (!inside) {
+			finishFocusZoom();
+			return;
+		}
+		if (focusCandidate.Get() != hover.item.Get() || focusCandidateZone != hover.zone) {
+			focusCandidate = hover.item;
+			focusCandidateZone = hover.zone;
+			focusDwell.start();
+			return;
+		}
+		static constexpr qint64 kFocusDwellMs = 200;
+		if (focusDwell.elapsed() < kFocusDwellMs)
+			return;
+
+		focusItem = hover.item;
+		focusScene = currentScene.Get();
+		focusItemScene = obs_sceneitem_get_scene(focusItem);
+		focusOriginal = hover.original;
+		focusLastCrop = focusOriginal.crop;
+		focusCaptureSize = hover.size;
+		focusActiveZone = hover.zone;
+		focusCenter = focusZones[(size_t)hover.zone].rect(hover.size).center();
+		focusLastCursor = hover.cursor;
+		focusIdleMs = 0;
+		const QString key = sceneItemKey(focusItem);
+		if (!key.isEmpty()) {
+			recoveryTransforms.insert(key, focusOriginal);
+			saveRecoveryState();
+		}
+		focusFrame.start();
+		return;
+	}
+
+	obs_source_t *source = obs_sceneitem_get_source(focusItem);
+	const int w = (int)obs_source_get_width(source);
+	const int h = (int)obs_source_get_height(source);
+	if (QSize(w, h) != focusCaptureSize) {
+		finishFocusZoom();
+		return;
+	}
+
+	const auto &original = focusOriginal;
+	const auto &base = original.crop;
+	const qint64 elapsed = std::min<qint64>(focusFrame.restart(), 50);
+	const int duration = std::max(1, inside ? animInMs : animOutMs);
+	const double step = (double)elapsed / duration;
+	focusProgress = clampd(focusProgress + (inside ? step : -step), 0.0, 1.0);
+	if (!inside && focusProgress <= 0.0) {
+		finishFocusZoom();
+		return;
+	}
+
+	if (inside) {
+		focusIdleMs = hover.cursor == focusLastCursor ? focusIdleMs + elapsed : 0;
+		focusLastCursor = hover.cursor;
+	}
+
+	// Returning the manual wheel zoom to 1× still leaves hover-to-zoom enabled.
+	const double hoverZoomFactor = zoomFactor > 1.0 ? zoomFactor : 2.0;
+
+	if (inside && zoomAnchor == ZoomAnchorMode::CursorFollow && followMouseRuntimeEnabled &&
+	    (mouseIdleTimeoutMs == 0 || focusIdleMs < mouseIdleTimeoutMs)) {
+		QPointF goal = hover.cursor;
+		if (followEdgeZonePct > 0) {
+			const double zoneRatio = followEdgeZonePct / 100.0;
+			goal.setX(zoominator::edge_zone_center(focusCenter.x(), goal.x(),
+							       (w - base.left - base.right) / hoverZoomFactor, zoneRatio));
+			goal.setY(zoominator::edge_zone_center(focusCenter.y(), goal.y(),
+							       (h - base.top - base.bottom) / hoverZoomFactor, zoneRatio));
+		}
+		const double speed = 2.0 + 1.35 * clampd(followSpeed, 0.25, 30.0);
+		focusCenter += (goal - focusCenter) * (1.0 - std::exp(-speed * elapsed / 1000.0));
+	}
+
+	const double zoom = 1.0 + (hoverZoomFactor - 1.0) * smoothstep(focusProgress);
+	zoominator::ItemCrop crop;
+	if (!zoominator::box_zoom_crop(w, h, {base.left, base.top, base.right, base.bottom}, zoom,
+				      focusCenter.x(), focusCenter.y(), crop))
+		return;
+	if (crop.l == focusLastCrop.left && crop.t == focusLastCrop.top && crop.r == focusLastCrop.right &&
+	    crop.b == focusLastCrop.bottom)
+		return;
+
+	// Preserve the original scaled width and height before OBS applies its bounds and alignment.
+	vec2 scale = original.scale;
+	scale.x *= (float)(w - base.left - base.right) / (float)(w - crop.l - crop.r);
+	scale.y *= (float)(h - base.top - base.bottom) / (float)(h - crop.t - crop.b);
+	focusLastCrop = {crop.l, crop.t, crop.r, crop.b};
+	set_focus_crop_and_scale(focusItemScene, focusItem, focusLastCrop, scale);
+}
+#endif
+
 bool ZoominatorController::mapCursorToScenePixels(int cursorX, int cursorY, float &sx, float &sy,
 						  bool &cursorInside) const
 {
@@ -2622,8 +2973,8 @@ void ZoominatorController::captureOriginalSceneItems(const std::vector<obs_scene
 	for (auto *item : items)
 		captureOriginal(item);
 
-	if (recoveryActive && !sceneItems.empty())
-		saveSettings();
+	if (!recoveryTransforms.isEmpty())
+		saveRecoveryState();
 
 	if (debug) {
 		for (const auto &state : sceneItems) {
@@ -3304,10 +3655,8 @@ void ZoominatorController::onTick()
 			return;
 		}
 
-		/* Runs before zoomActive is published, so the graphics thread cannot be
-		 * reading sceneItems while this mutates it. captureOriginalSceneItems
-		 * may also saveSettings(), which does file IO - another reason it has
-		 * to stay off the render path. */
+		/* Capture the original transforms and record recovery before publishing
+		 * zoomActive to the graphics thread. */
 		captureOriginalSceneItems(items);
 		if (sceneItems.empty())
 			return;
@@ -3342,7 +3691,17 @@ void ZoominatorController::onTick()
 	float sx = 0.0f, sy = 0.0f;
 	bool insideNow = false;
 	refreshCaptureTargets(QDateTime::currentMSecsSinceEpoch());
-	const bool mappedNow = getCursorPos(cx, cy) && mapCursorToScenePixels(cx, cy, sx, sy, insideNow);
+	bool mappedNow;
+#if defined(__linux__)
+	if (QGuiApplication::platformName().startsWith(QStringLiteral("wayland"), Qt::CaseInsensitive)) {
+		mappedNow = mapPipeWireCursor(sceneSource ? obs_scene_from_source(sceneSource) : nullptr, cx, cy,
+					      sx, sy);
+		insideNow = mappedNow;
+	} else
+#endif
+	{
+		mappedNow = getCursorPos(cx, cy) && mapCursorToScenePixels(cx, cy, sx, sy, insideNow);
+	}
 
 	if (debug) {
 		const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
@@ -3435,10 +3794,8 @@ void ZoominatorController::videoTick(double seconds)
 
 void ZoominatorController::finishZoomOnMainThread()
 {
-	restoringRecovery = true;
 	restoreOriginalSceneItemsFromState();
-	restoringRecovery = false;
-	clearRecoveryActive();
+	clearZoomRecovery();
 	tickingWanted.store(false, std::memory_order_release);
 	ensureTicking(false);
 	resetState();
@@ -4150,23 +4507,29 @@ bool ZoominatorController::triggerMatchesMouse(unsigned int msg, unsigned short 
 #endif
 }
 
+void ZoominatorController::toggleZoom()
+{
+	zoomLatched = !zoomLatched;
+	if (!zoomLatched) {
+		startZoomOut();
+		return;
+	}
+
+	followHasPos = false;
+	lastCursorSampleValid = false;
+	lastCursorMovementMs = 0;
+	mouseTrackingIdle = false;
+	targetHasPos = false;
+	startZoomIn();
+}
+
 void ZoominatorController::onTriggerDown()
 {
 	if (debug)
 		blog(LOG_INFO, "[Zoominator] Trigger DOWN");
 
 	if (hotkeyMode == "toggle") {
-		zoomLatched = !zoomLatched;
-		if (zoomLatched) {
-			followHasPos = false;
-			lastCursorSampleValid = false;
-			lastCursorMovementMs = 0;
-			mouseTrackingIdle = false;
-			targetHasPos = false;
-			startZoomIn();
-		} else {
-			startZoomOut();
-		}
+		toggleZoom();
 		return;
 	}
 
@@ -4738,10 +5101,9 @@ void ZoominatorController::installHooks()
 
 	const QString platform = QGuiApplication::platformName();
 	if (platform.startsWith(QStringLiteral("wayland"), Qt::CaseInsensitive)) {
-		blog(LOG_WARNING,
-		     "[Zoominator] Native Wayland session detected. XInput2 hooks and global cursor tracking are disabled. "
-		     "The Global Shortcuts portal can provide hotkeys, but Wayland has no passive global cursor-position "
-		     "portal; full tracking requires a compositor-supported input-capture workflow.");
+		blog(LOG_INFO,
+		     "[Zoominator] Native Wayland: cursor tracking uses supported OBS PipeWire captures. "
+		     "XInput2 hooks are disabled.");
 		return;
 	}
 

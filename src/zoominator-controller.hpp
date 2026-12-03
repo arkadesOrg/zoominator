@@ -2,6 +2,7 @@
 
 #include <obs-module.h>
 #include <obs-frontend-api.h>
+#include <obs.hpp>
 
 #include <QObject>
 #include <QPointer>
@@ -10,6 +11,7 @@
 #include <QSocketNotifier>
 #include <QTimer>
 #include <QElapsedTimer>
+#include <QSize>
 #include <QString>
 #include <QHash>
 #include <atomic>
@@ -18,6 +20,7 @@
 #include <vector>
 
 #include "capture-mapping.hpp"
+#include "focus-zone.hpp"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -61,10 +64,11 @@ public:
 	void initialize();
 	void shutdown();
 	void showDialog();
-	void saveSettings();
+	bool saveSettings();
 	void loadSettings();
 	void notifySettingsChanged();
 	void rebuildRuntimeHooks();
+	void refreshFocusZones();
 
 	QString screenKey;
 	QString hotkeySequence;
@@ -113,6 +117,10 @@ public:
 	bool debug = false;
 
 	QSet<QString> includedSources;
+	bool autoZoom = false;
+	std::vector<zoominator::FocusZone> focusZones;
+	int focusEditorRow = 0;
+	QString focusPreviewCapture;
 
 signals:
 	void settingsChanged();
@@ -126,9 +134,13 @@ private:
 	ZoominatorController(const ZoominatorController &) = delete;
 	ZoominatorController &operator=(const ZoominatorController &) = delete;
 
-	QString configPath() const;
+	QString configPath(const char *file = "zoominator.json") const;
 
 	void ensureTicking(bool on);
+	void finishFocusZoom();
+#if defined(__linux__)
+	void tickFocusZone();
+#endif
 	void startZoomIn();
 	void startZoomOut();
 	void resetState();
@@ -137,6 +149,7 @@ private:
 	void uninstallHooks();
 	bool needsKeyboardHook() const;
 	bool needsMouseHook() const;
+	void toggleZoom();
 	void onTriggerDown();
 	void onTriggerUp();
 	void beginWheelZoomGesture();
@@ -152,6 +165,9 @@ private:
 	void enumerateTargetItemsInCurrentScene(std::vector<obs_sceneitem_t *> &items) const;
 
 	bool getCursorPos(int &x, int &y) const;
+#if defined(__linux__)
+	bool mapPipeWireCursor(obs_scene_t *scene, int &x, int &y, float &sx, float &sy) const;
+#endif
 	bool mapCursorToScenePixels(int cursorX, int cursorY, float &sx, float &sy, bool &cursorInside) const;
 
 	void captureOriginal(obs_sceneitem_t *item);
@@ -283,24 +299,41 @@ private:
 		vec2 lastAppliedScale{};
 	};
 
+	QTimer focusTimer;
+	QElapsedTimer focusDwell;
+	QElapsedTimer focusFrame;
+	OBSSceneItem focusCandidate;
+	int focusCandidateZone = -1;
+	int focusActiveZone = -1;
+	QPointF focusCenter;
+	QPoint focusLastCursor;
+	qint64 focusIdleMs = 0;
+	OBSSceneItem focusItem;
+	OBSSource focusScene;
+	OBSScene focusItemScene;
+	OrigState focusOriginal;
+	obs_sceneitem_crop focusLastCrop{};
+	QSize focusCaptureSize;
+	double focusProgress = 0.0;
+
 	QString sceneItemKey(obs_sceneitem_t *item) const;
 	OrigState readSceneItemTransform(obs_sceneitem_t *item) const;
 	void applySceneItemTransform(obs_sceneitem_t *item, const OrigState &state);
 	void loadRecoveryMap(obs_data_t *data);
 	void saveRecoveryMap(obs_data_t *data);
+	void loadRecoveryState(obs_data_t *legacySettings);
+	void saveRecoveryState();
 	void scheduleSettingsSave(int delayMs = 250);
-	void restoreRecoveryIfNeeded();
-	void markRecoveryActive();
-	void clearRecoveryActive();
+	bool restoreRecoveryItem(obs_sceneitem_t *item);
+	void clearZoomRecovery();
 	void requestRecoveryRestore();
 	static void frontendEventCallback(enum obs_frontend_event event, void *data);
 
 	std::vector<SceneItemState> sceneItems;
 	QHash<QString, OrigState> recoveryTransforms;
+	QHash<QString, OrigState> pendingRecoveryTransforms;
 	bool pendingSettingsSave = false;
 	bool shuttingDown = false;
-	bool recoveryActive = false;
-	bool restoringRecovery = false;
 	bool sceneContentBoundsValid = false;
 	vec2 sceneContentMin{};
 	vec2 sceneContentMax{};
