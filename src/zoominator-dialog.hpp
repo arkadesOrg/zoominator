@@ -69,6 +69,7 @@ private:
 	QPushButton *btnClearFollowToggleHotkey = nullptr;
 
 	QComboBox *cmbTrigger = nullptr;
+	QCheckBox *chkWaylandShortcuts = nullptr;
 	QKeySequenceEdit *editHotkey = nullptr;
 	QPushButton *btnClearHotkey = nullptr;
 	QComboBox *cmbMouseBtn = nullptr;

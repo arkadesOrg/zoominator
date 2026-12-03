@@ -44,6 +44,8 @@
 #include "edge-zone.hpp"
 
 #ifdef __linux__
+#include "wayland-shortcuts.hpp"
+
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysymdef.h>
@@ -660,6 +662,10 @@ void ZoominatorController::shutdown()
 	focusTimer.stop();
 	finishFocusZoom();
 	shuttingDown = true;
+#if defined(__linux__)
+	if (waylandShortcuts)
+		waylandShortcuts->setEnabled(false);
+#endif
 	/* Must come first: obs_remove_tick_callback blocks until any in-flight tick
 	 * returns, so after this the graphics thread can no longer touch our state
 	 * while the teardown below dismantles it. */
@@ -700,6 +706,7 @@ void ZoominatorController::showDialog()
 void ZoominatorController::loadSettings()
 {
 	screenKey.clear();
+	waylandShortcutsEnabled = false;
 
 	hotkeySequence = QStringLiteral("Ctrl+F1");
 	hotkeyMode = QStringLiteral("hold");
@@ -770,6 +777,7 @@ void ZoominatorController::loadSettings()
 		hotkeySequence = QStringLiteral("Ctrl+F1");
 	hotkeyMode = getStr("hotkey_mode");
 	followToggleHotkeySequence = getStr("follow_toggle_hotkey");
+	waylandShortcutsEnabled = obs_data_get_bool(data, "wayland_shortcuts");
 	if (hotkeyMode != "toggle")
 		hotkeyMode = "hold";
 
@@ -1013,6 +1021,7 @@ bool ZoominatorController::saveSettings()
 	obs_data_set_string(data, "hotkey", hotkeySequence.toUtf8().constData());
 	obs_data_set_string(data, "hotkey_mode", hotkeyMode.toUtf8().constData());
 	obs_data_set_string(data, "follow_toggle_hotkey", followToggleHotkeySequence.toUtf8().constData());
+	obs_data_set_bool(data, "wayland_shortcuts", waylandShortcutsEnabled);
 
 	obs_data_set_string(data, "trigger_type", triggerType.toUtf8().constData());
 	obs_data_set_string(data, "mouse_button", mouseButton.toUtf8().constData());
@@ -5058,6 +5067,29 @@ bool ZoominatorController::needsMouseHook() const
 
 void ZoominatorController::installHooks()
 {
+#if defined(__linux__)
+	if (QGuiApplication::platformName().startsWith(QStringLiteral("wayland"), Qt::CaseInsensitive)) {
+		if (!waylandShortcuts && waylandShortcutsEnabled) {
+			waylandShortcuts = new WaylandShortcuts(this);
+			connect(waylandShortcuts, &WaylandShortcuts::zoomPressed, this, [this](bool pressed) {
+				if (shuttingDown)
+					return;
+				if (pressed)
+					onTriggerDown();
+				else if (zoomPressed)
+					onTriggerUp();
+			});
+			connect(waylandShortcuts, &WaylandShortcuts::toggleFollow, this, [this]() {
+				if (!shuttingDown)
+					toggleFollowMouseRuntime();
+			});
+		}
+		if (waylandShortcuts)
+			waylandShortcuts->setEnabled(waylandShortcutsEnabled);
+		return;
+	}
+#endif
+
 	if (!needsKeyboardHook() && !needsMouseHook())
 		return;
 
@@ -5098,14 +5130,6 @@ void ZoominatorController::installHooks()
 	}
 #elif defined(__linux__)
 	g_ctl = this;
-
-	const QString platform = QGuiApplication::platformName();
-	if (platform.startsWith(QStringLiteral("wayland"), Qt::CaseInsensitive)) {
-		blog(LOG_INFO,
-		     "[Zoominator] Native Wayland: cursor tracking uses supported OBS PipeWire captures. "
-		     "XInput2 hooks are disabled.");
-		return;
-	}
 
 	if (!xiDisplay) {
 		xiDisplay = XOpenDisplay(nullptr);
